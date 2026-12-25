@@ -4,3 +4,4 @@ __pycache__/
 *.pyc
 *.bak*
 .vscode/.ascript-sync.json
+local_config.py

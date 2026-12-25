@@ -6,7 +6,9 @@
   1. 每日签到 + 签到后「看视频再领」翻倍广告
   2. 看视频 领SVIP 尊享（3/3）
   3. 看广告领金币（3/3）
-明确不做：看视频领奖励、看广告补充投屏/视频时长、看广告解锁下载。
+可选任务：看视频领奖励（累计观看 60 分钟 +60 金币），由 config.ENABLE_WATCH_REWARD_60MIN 控制，默认关闭。
+明确不做：看广告补充投屏/视频时长、看广告解锁下载。
+可选通知：任务结束后可发送 Telegram 汇总（ENABLE_TG_NOTIFY，默认关闭）。
 
 已静态扫描 dm.apk 全量广告 SDK 并原生+OCR 双通道适配：
   - 聚合层：ToBid/WindMill、BeiZi Fusion、GroMore
@@ -37,6 +39,7 @@ STATS = {
     "checkin_double_done": False,
     "svip_watched": 0,
     "coin_ads_watched": 0,
+    "watch_reward": "未开启",
 }
 
 # ============== 全量广告 SDK 原生控件 ID 表（静态拆包 dm.apk 提取） ==============
@@ -1066,6 +1069,501 @@ def do_coin_ads():
         sleep_s(2.0)
 
 
+
+# ============== 可选任务：看视频领奖励（+60 金币，累计观看 60 分钟） ==============
+
+def _cfg(name, default):
+    return getattr(cfg, name, default)
+
+
+def press_back():
+    """返回上一页：优先 AScript 返回键，失败则点页面左上角「返回」控件"""
+    for fn in (
+        lambda: action.Key.back(),
+        lambda: action.back(),
+    ):
+        try:
+            fn()
+            return True
+        except Exception:
+            continue
+    back = find_node_desc("^返回$")
+    if back:
+        return click_node(back, "返回")
+    action.click(rx(0.067), ry(0.069))
+    return True
+
+
+def _node_desc(node):
+    for attr in ("desc", "contentDescription", "content_desc"):
+        v = getattr(node, attr, None)
+        if v:
+            return str(v)
+    return ""
+
+
+def _all_nodes():
+    for mode in (0, 2):
+        try:
+            nodes = Selector(mode).find_all(300)
+            if nodes:
+                return list(nodes)
+        except Exception:
+            continue
+    return []
+
+
+def scroll_task_to_top():
+    for _ in range(3):
+        if find_node_text("^我的金币$") or find_node_desc("我的金币.*"):
+            return True
+        scroll_task_page("up")
+    return bool(find_node_text("^我的金币$"))
+
+
+def read_coin_balance():
+    """回到任务中心顶部读取「我的金币」余额，读不到返回 None"""
+    try:
+        if not ensure_task_center():
+            return None
+        scroll_task_to_top()
+        for n in _all_nodes():
+            for txt in (str(getattr(n, "text", "") or ""), _node_desc(n)):
+                m = re.search(r"我的金币\s*(\d+)", txt)
+                if m:
+                    return int(m.group(1))
+        label = find_node_text("^我的金币$")
+        lp = node_center(label) if label else None
+        if lp:
+            best = None
+            for n in find_all_nodes_text(r"^\d+$"):
+                p = node_center(n)
+                if p and lp[1] < p[1] < lp[1] + ry(0.08) and abs(p[0] - lp[0]) < rx(0.25):
+                    best = int(str(getattr(n, "text", "0")).strip())
+                    break
+            if best is not None:
+                return best
+        items = ocr_all(rect=[0, 0, SCREEN_W, ry(0.30)])
+        for it in items:
+            t = str(it.get("text", "")).strip()
+            if re.fullmatch(r"\d{1,7}", t) and int(it.get("center_y", 0)) > ry(0.15):
+                return int(t)
+    except Exception as e:
+        log("读取金币余额失败: {}".format(e))
+    return None
+
+
+def locate_watch_reward_card(max_scroll=4):
+    """在任务中心找到「看视频领奖励」卡片，返回标题节点"""
+    if not ensure_task_center():
+        return None
+    for i in range(max_scroll + 1):
+        node = find_node_text("^看视频领奖励$")
+        if node and node_center(node):
+            p = node_center(node)
+            if ry(0.12) < p[1] < ry(0.90):
+                return node
+        scroll_task_page("down")
+    return find_node_text("^看视频领奖励$")
+
+
+def read_watch_reward_state():
+    """
+    读取「看视频领奖励」卡片状态：
+    返回 dict(watched, target, button, button_node)；button 为 去观看/领取/已完成/已领取/""。
+    """
+    state = {"watched": None, "target": int(_cfg("WATCH_REWARD_TARGET_MINUTES", 60)), "button": "", "button_node": None}
+    title = locate_watch_reward_card()
+    if not title:
+        log("未找到「看视频领奖励」卡片")
+        return state
+    tp = node_center(title)
+    ty = tp[1] if tp else ry(0.82)
+    band = max(90, ry(0.075))
+
+    prog_re = re.compile(r"今日已观看\s*(\d+)\s*/\s*(\d+)")
+    for n in _all_nodes():
+        txt = str(getattr(n, "text", "") or "")
+        m = prog_re.search(txt)
+        if m:
+            p = node_center(n)
+            if p is None or abs(p[1] - ty) < band * 1.5:
+                state["watched"] = int(m.group(1))
+                state["target"] = int(m.group(2))
+                break
+    if state["watched"] is None:
+        for it in ocr_all():
+            m = prog_re.search(str(it.get("text", ""))) or re.search(r"已观看\s*(\d+)\s*/\s*(\d+)", str(it.get("text", "")))
+            if m:
+                state["watched"] = int(m.group(1))
+                state["target"] = int(m.group(2))
+                break
+
+    best_dy = 9999
+    for label in ("领取", "去观看", "已完成", "已领取", "已完成领取"):
+        for b in find_all_nodes_text("^" + label + "$"):
+            bp = node_center(b)
+            if not bp or bp[0] < rx(0.65):
+                continue
+            dy = abs(bp[1] - ty)
+            if dy < band and dy < best_dy:
+                best_dy = dy
+                state["button"] = label
+                state["button_node"] = b
+    if not state["button"]:
+        items = ocr_all(rect=[rx(0.65), max(0, ty - band), SCREEN_W, min(SCREEN_H, ty + band)])
+        for label in ("已完成", "已领取", "领取", "去观看"):
+            it = ocr_match(items, "^" + label + "$")
+            if it:
+                state["button"] = label
+                break
+    log("「看视频领奖励」状态: 今日已观看 {} / {} 分钟，按钮 [{}]".format(
+        state["watched"], state["target"], state["button"] or "未识别"))
+    return state
+
+
+def claim_watch_reward(state):
+    """进度已满时点击「领取」，并处理领取后的奖励弹窗"""
+    btn = state.get("button_node")
+    if btn is not None:
+        click_node(btn, "看视频领奖励-领取")
+    elif state.get("button") == "领取":
+        title = find_node_text("^看视频领奖励$")
+        tp = node_center(title) if title else None
+        action.click(rx(0.823), tp[1] if tp else ry(0.83))
+        log("点击「领取」兜底坐标")
+    else:
+        return False
+    sleep_s(3.0)
+    dismiss_home_or_checkin_popup()
+    if find_node_text("恭喜获得金币"):
+        dismiss_home_or_checkin_popup()
+    return True
+
+
+def is_on_player_page():
+    return bool(find_node_text("^选集$")) and get_foreground_pkg() == cfg.APP_PKG
+
+
+def goto_home_tab():
+    tab = find_node_text("^首页$")
+    p = node_center(tab) if tab else None
+    if p and p[1] > ry(0.88):
+        action.click(p[0], p[1] - max(15, ry(0.011)))
+    else:
+        action.click(rx(0.125), ry(0.966))
+    log("点击底部「首页」Tab")
+    sleep_s(2.5)
+
+
+def open_hot_rank_first():
+    """在首页「热播榜」点击第一名，进入番剧播放页"""
+    for attempt in range(5):
+        if get_foreground_pkg() != cfg.APP_PKG:
+            bring_anime_to_front(3.0)
+            continue
+        if is_on_player_page():
+            return True
+        header = find_node_text("^热播榜$")
+        hp = node_center(header) if header else None
+        if not hp:
+            # 可能还停在播放页以外的页面，或首页被滚动
+            if find_node_text("^首页$"):
+                goto_home_tab()
+            else:
+                press_back()
+                sleep_s(2.0)
+            continue
+        target = None
+        for n in find_all_nodes_text("^1$"):
+            p = node_center(n)
+            if p and hp[1] < p[1] < hp[1] + ry(0.12) and p[0] < rx(0.30):
+                target = p
+                break
+        if target:
+            cx, cy = target[0] + rx(0.07), target[1] + ry(0.10)
+        else:
+            cx, cy = hp[0] + rx(0.07), hp[1] + ry(0.16)
+        log("点击首页「热播榜」第一名: ({}, {})".format(cx, cy))
+        action.click(cx, cy)
+        sleep_s(5.0)
+        for _ in range(4):
+            if is_on_player_page():
+                title = find_node_text("^选集$")
+                log("已进入热播榜第一名播放页")
+                return True
+            sleep_s(1.5)
+    return is_on_player_page()
+
+
+def _player_region_node_desc(pattern):
+    rx_pat = re.compile(pattern)
+    for n in _all_nodes():
+        d = _node_desc(n)
+        if d and rx_pat.search(d):
+            p = node_center(n)
+            if p and p[1] < ry(0.36):
+                return n
+    return None
+
+
+def ensure_playback(paused_rounds):
+    """
+    播放页保活：处理暂停、找片源/加载失败、播前贴片、下一集提示等。
+    返回更新后的 paused_rounds。
+    """
+    # 1. 加载失败 / 重试
+    retry = find_node_text("重试|重新加载|点击刷新|刷新重试|重新获取")
+    if retry:
+        click_node(retry, "播放加载失败-重试")
+        sleep_s(4.0)
+        return 0
+
+    # 2. 播完提示「下一集」「继续播放」
+    nxt = find_node_text("^下一集$|^播放下一集$|^继续播放$")
+    if nxt:
+        p = node_center(nxt)
+        if p and p[1] < ry(0.40):
+            click_node(nxt, "播放下一集")
+            sleep_s(4.0)
+            return 0
+
+    # 3. 播前贴片广告：只点「跳过」
+    skip = find_node_text(r"跳过广告|^跳过$|跳过\s*\d+|\d+\s*秒后可跳过")
+    if skip:
+        p = node_center(skip)
+        if p and p[1] < ry(0.36):
+            click_node(skip, "跳过播前贴片")
+            sleep_s(2.0)
+            return 0
+
+    # 4. 中央大播放按钮 = 当前暂停
+    play = _player_region_node_desc("^播放$")
+    if play:
+        paused_rounds += 1
+        click_node(play, "播放页已暂停，点击继续播放")
+        sleep_s(3.0)
+        if paused_rounds >= 3:
+            # 多次点击仍暂停：可能本集已播完且未自动切集，尝试点选集列表中的下一集
+            log("连续 {} 次检测到暂停，尝试切换到下一集".format(paused_rounds))
+            switch_to_next_episode()
+            paused_rounds = 0
+        return paused_rounds
+
+    # 5. 仍在找片源则耐心等待
+    if find_node_text("正在为你找片源|加载中|视频加载中"):
+        log("播放页正在加载片源，等待...")
+        sleep_s(3.0)
+    return 0
+
+
+def switch_to_next_episode():
+    """在「选集」横向列表中点击当前集右侧的下一集；失败则重新进入热播榜第一名"""
+    episodes = []
+    label = find_node_text("^选集$")
+    lp = node_center(label) if label else None
+    if lp:
+        for n in find_all_nodes_text(r"^\d+$"):
+            p = node_center(n)
+            if p and lp[1] < p[1] < lp[1] + ry(0.12):
+                episodes.append((p[0], str(getattr(n, "text", "")).strip(), n))
+    episodes.sort(key=lambda e: e[0])
+    if len(episodes) >= 2:
+        # 无法可靠判断高亮集数时，优先点击列表第二格（通常为当前集的下一集）
+        _, txt, node = episodes[1]
+        click_node(node, "选集-第{}集".format(txt))
+        sleep_s(5.0)
+        play = _player_region_node_desc("^播放$")
+        if play:
+            click_node(play, "切集后继续播放")
+            sleep_s(3.0)
+        return True
+    log("未能切换下一集，返回首页重新进入热播榜第一名")
+    press_back()
+    sleep_s(2.5)
+    return open_hot_rank_first()
+
+
+def watch_playback_for(seconds):
+    """挂机观看指定秒数，期间定期保活；不会死循环阻塞"""
+    poll = max(15, int(_cfg("WATCH_REWARD_POLL_SEC", 60)))
+    end_ts = time.time() + seconds
+    paused_rounds = 0
+    off_player_rounds = 0
+    last_report = 0
+    log("开始挂机观看，计划 {:.1f} 分钟".format(seconds / 60.0))
+    while time.time() < end_ts:
+        pkg = get_foreground_pkg()
+        if pkg == cfg.MIUI_SEC_PKG:
+            handle_miui_permission_dialog(allow=False)
+            continue
+        if pkg and pkg != cfg.APP_PKG and pkg != cfg.ASCRIPT_PKG:
+            log("播放期间跳出到 [{}]，拉回动漫共和国".format(pkg))
+            bring_anime_to_front(3.0)
+            continue
+        if not is_on_player_page():
+            off_player_rounds += 1
+            log("当前不在播放页（第 {} 次），尝试回到热播榜第一名".format(off_player_rounds))
+            if find_node_text("^热播榜$") or off_player_rounds >= 2:
+                open_hot_rank_first()
+            else:
+                sleep_s(3.0)
+            continue
+        off_player_rounds = 0
+        paused_rounds = ensure_playback(paused_rounds)
+
+        if time.time() - last_report >= 300:
+            last_report = time.time()
+            log("挂机观看中，剩余约 {:.1f} 分钟".format(max(0, end_ts - time.time()) / 60.0))
+        sleep_s(min(poll, max(1, end_ts - time.time())))
+    log("本段挂机观看结束")
+
+
+def leave_player_to_task_center():
+    for _ in range(4):
+        if is_on_task_center():
+            return True
+        if is_on_player_page():
+            back = find_node_desc("^返回$")
+            if back:
+                click_node(back, "播放页-返回")
+            else:
+                press_back()
+            sleep_s(2.5)
+            continue
+        if ensure_task_center():
+            return True
+    return ensure_task_center()
+
+
+def do_watch_reward_60min():
+    """
+    可选任务：看视频领奖励（累计观看 60 分钟 +60 金币）。
+    每次进入首页「热播榜」第一名播放；分段挂机后回任务中心核验进度，
+    未满则按剩余分钟补播，直到 60/60 并领取成功（或显示已完成/已领取）。
+    """
+    if not _cfg("ENABLE_WATCH_REWARD_60MIN", False):
+        log("「看视频领奖励（60 分钟）」开关未开启，跳过")
+        STATS["watch_reward"] = "未开启"
+        return False
+    target_default = int(_cfg("WATCH_REWARD_TARGET_MINUTES", 60))
+    log("=== [4/4] 检查「看视频领奖励」（累计 {} 分钟）===".format(target_default))
+    max_rounds = int(_cfg("WATCH_REWARD_MAX_ROUNDS", 8))
+    start = time.time()
+    hard_limit = start + (target_default + 40) * 60
+
+    for rnd in range(1, max_rounds + 1):
+        if time.time() > hard_limit:
+            log("「看视频领奖励」超过总时长上限，停止")
+            break
+        state = read_watch_reward_state()
+        watched, target, button = state["watched"], state["target"], state["button"]
+        if watched is not None:
+            STATS["watch_reward"] = "{}/{} 分钟".format(watched, target)
+
+        if button in ("已完成", "已领取"):
+            log("「看视频领奖励」已{}，任务完成".format(button))
+            STATS["watch_reward"] += "，" + button
+            return True
+
+        if button == "领取" or (watched is not None and watched >= target):
+            if button == "领取":
+                claim_watch_reward(state)
+                sleep_s(2.0)
+                again = read_watch_reward_state()
+                if again["watched"] is not None:
+                    STATS["watch_reward"] = "{}/{} 分钟".format(again["watched"], again["target"])
+                if again["button"] in ("已完成", "已领取") or again["button"] != "领取":
+                    log("「看视频领奖励」奖励已领取")
+                    STATS["watch_reward"] += "，已领取"
+                    return True
+                log("点击领取后仍显示「领取」，稍后重试")
+                continue
+            # 进度已满但按钮尚未变成领取，稍等刷新
+            log("进度已满但未出现「领取」按钮，等待刷新")
+            sleep_s(5.0)
+            scroll_task_page("down")
+            continue
+
+        if watched is None:
+            log("未能解析观看进度，按剩余 {} 分钟估算".format(target_default))
+            remaining = target_default
+        else:
+            remaining = max(0, target - watched)
+
+        log("第 {} 轮：还需观看约 {} 分钟，前往热播榜第一名".format(rnd, remaining))
+        # 从卡片「去观看」进入（会跳到首页热播榜）；找不到按钮则直接回首页
+        if state["button_node"] is not None and button == "去观看":
+            click_node(state["button_node"], "看视频领奖励-去观看")
+            sleep_s(4.0)
+        else:
+            goto_home_tab()
+        if not open_hot_rank_first():
+            log("未能进入热播榜第一名播放页，稍后重试")
+            leave_player_to_task_center()
+            continue
+
+        # 若进入后处于暂停，先开始播放
+        ensure_playback(0)
+        # 剩余分钟 + 2 分钟缓冲（覆盖缓冲、切集耗时）；至少播 1.5 分钟
+        seconds = max(90, remaining * 60 + 120)
+        seconds = min(seconds, max(60, hard_limit - time.time()))
+        watch_playback_for(seconds)
+        leave_player_to_task_center()
+
+    state = read_watch_reward_state()
+    if state["watched"] is not None:
+        STATS["watch_reward"] = "{}/{} 分钟".format(state["watched"], state["target"])
+    if state["button"] == "领取":
+        claim_watch_reward(state)
+        state = read_watch_reward_state()
+    if state["button"] in ("已完成", "已领取"):
+        STATS["watch_reward"] += "，" + state["button"]
+        return True
+    log("「看视频领奖励」结束时仍未确认领取: {}".format(STATS["watch_reward"]))
+    return False
+
+
+def send_tg_notify(text):
+    """可选 Telegram 通知：标准库 urllib 发送，失败只记日志不影响主流程"""
+    if not _cfg("ENABLE_TG_NOTIFY", False):
+        return False
+    token = str(_cfg("TG_BOT_TOKEN", "") or "").strip()
+    chat_id = str(_cfg("TG_CHAT_ID", "") or "").strip()
+    if not token or not chat_id:
+        log("TG 通知已开启，但 TG_BOT_TOKEN / TG_CHAT_ID 为空，跳过发送")
+        return False
+    base = str(_cfg("TG_API_BASE", "https://api.telegram.org") or "https://api.telegram.org").rstrip("/")
+    try:
+        import urllib.request
+        import urllib.parse
+        url = "{}/bot{}/sendMessage".format(base, token)
+        data = urllib.parse.urlencode({"chat_id": chat_id, "text": text}).encode("utf-8")
+        req = urllib.request.Request(url, data=data, method="POST")
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            ok = 200 <= int(resp.getcode()) < 300
+        log("TG 通知发送{}".format("成功" if ok else "失败"))
+        return ok
+    except Exception as e:
+        # 异常信息里可能带 URL（含 token），只记录异常类型
+        log("TG 通知发送失败: {}".format(type(e).__name__))
+        return False
+
+
+def build_summary(elapsed_sec, coins):
+    mins, secs = divmod(int(elapsed_sec), 60)
+    lines = [
+        "动漫共和国每日任务汇总 ({})".format(time.strftime("%Y-%m-%d %H:%M")),
+        "签到: {}".format("已完成" if STATS.get("checkin_done") else "未确认"),
+        "签到翻倍: {}".format("已完成" if STATS.get("checkin_double_done") else "未确认"),
+        "看视频领SVIP: {}/3".format(STATS.get("svip_watched", 0)),
+        "看广告领金币: {}/3".format(STATS.get("coin_ads_watched", 0)),
+        "看番60分钟: {}".format(STATS.get("watch_reward", "未开启")),
+        "当前金币: {}".format(coins if coins is not None else "未读取"),
+        "耗时: {}分{}秒".format(mins, secs),
+    ]
+    return "\n".join(lines)
+
 def main():
     global SCREEN_W, SCREEN_H
     try:
@@ -1103,11 +1601,30 @@ def main():
         log("错误：无法进入动漫共和国「任务中心」，结束运行")
         return
 
+    run_start = time.time()
     do_daily_checkin()
     do_svip_videos()
     do_coin_ads()
 
+    if getattr(cfg, "ENABLE_WATCH_REWARD_60MIN", False):
+        try:
+            do_watch_reward_60min()
+        except Exception:
+            log("「看视频领奖励」执行异常:\n" + traceback.format_exc())
+            STATS["watch_reward"] = str(STATS.get("watch_reward", "")) + "（异常中断）"
+    else:
+        log("「看视频领奖励（60 分钟）」开关未开启，跳过")
+
+    coins = None
+    try:
+        coins = read_coin_balance()
+    except Exception as e:
+        log("读取金币余额异常: {}".format(e))
+    summary = build_summary(time.time() - run_start, coins)
     log("全部目标任务执行完毕！统计: {}".format(STATS))
+    for line in summary.split("\n"):
+        log(line)
+    send_tg_notify(summary)
 
 
 def _run_safe():

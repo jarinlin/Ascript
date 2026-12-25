@@ -1,12 +1,17 @@
 # -*- coding: utf-8 -*-
 """
 动漫共和国 每日任务自动化脚本（Android AScript）
-适用设备：Android（已实测 Redmi 24090RA29C / Android 16 / 1220x2712）
+适用设备：Android（兼容 1220x2712 红米真机 与 720x1280 MuMu 12 模拟器）
 自动化范围：
   1. 每日签到 + 签到后「看视频再领」翻倍广告
   2. 看视频 领SVIP 尊享（3/3）
   3. 看广告领金币（3/3）
 明确不做：看视频领奖励、看广告补充投屏/视频时长、看广告解锁下载。
+
+已静态扫描 dm.apk 全量广告 SDK 并原生+OCR 双通道适配：
+  - 聚合层：ToBid/WindMill、BeiZi Fusion、GroMore
+  - 广告联盟：快手 KWAD、倍孜 BeiZi (+ASNP bsyad)、Sigmob、穿山甲 CSJ/Pangle、
+              优量汇 GDT、百度百青藤 MobAds、美数 Meishu
 """
 
 import os
@@ -33,6 +38,124 @@ STATS = {
     "svip_watched": 0,
     "coin_ads_watched": 0,
 }
+
+# ============== 全量广告 SDK 原生控件 ID 表（静态拆包 dm.apk 提取） ==============
+
+# 1. 倍孜 BeiZi / ASNP 提前领奖/加速机会遮罩弹窗的「关闭弹窗并恢复原倒计时」按钮
+PRIVILEGE_CANCEL_IDS = (
+    "beizi_reward_video_cancel_privilege_dialog_tv",
+    "beizi_custom_reward_video_cancel_privilege_dialog_tv",
+    "bsyad_plg_reward_qget_close",
+    "bsyad_plg_tv_cancel",
+)
+
+# 2. 广告内非核心次级弹窗（下载详情/合规/优惠券/金牛/订阅弹窗）关闭或取消按钮
+SUB_DIALOG_DISMISS_IDS = (
+    "beizi_download_dialog_close_iv",
+    "beizi_download_dialog_market_cancel_tv",
+    "adscope_download_dialog_close_iv",
+    "adscope_custom_dialog_cancel_tv",
+    "ms_dialog_meishu_download_cancel",
+    "ms_dialog_close",
+    "ksad_reward_jinniu_dialog_btn_close",
+    "ksad_reward_order_dialog_btn_close",
+    "ksad_live_subscribe_dialog_btn_close",
+    "ksad_card_close",
+    "ksad_card_app_close",
+    "ksad_install_cancel",
+    "ksad_install_tips_close",
+)
+
+# 3. 未领奖前误触退出时的「继续观看/留下看看」挽留确认按钮
+RETENTION_CONTINUE_IDS = (
+    "ksad_continue_btn",
+    "ksad_reward_time_close_dialog_btn_continue",
+    "ksad_reward_close_extend_dialog_btn_continue",
+    "ksad_reward_task_dialog_continue",
+    "ksad_reward_jinniu_dialog_btn_continue",
+    "ksad_interstitial_intercept_dialog_btn_continue",
+    "ksad_live_subscribe_dialog_btn_continue",
+    "ksad_web_exit_intercept_positive_btn",
+)
+
+# 4. 已领奖后挽留弹窗（「再看一个获取更多奖励」等）的「坚持退出/放弃」按钮
+RETENTION_EXIT_IDS = (
+    "ksad_reward_time_close_dialog_btn_deny",
+    "ksad_reward_close_extend_dialog_btn_deny",
+    "ksad_reward_task_dialog_abandon",
+    "ksad_reward_jinniu_dialog_btn_deny",
+    "ksad_interstitial_intercept_dialog_btn_deny",
+    "ksad_web_exit_intercept_negative_btn",
+)
+
+# 5. 奖励已达成 / 落地页后的各家 SDK 原生关闭/跳过按钮
+AD_CLOSE_IDS = (
+    # 快手 KWAD
+    "ksad_end_close_btn",
+    "ksad_close_btn",
+    "ksad_detail_close_btn",
+    "ksad_right_close",
+    "ksad_ad_endcard_close_root",
+    "ksad_live_end_page_close_btn",
+    "ksad_live_subscribe_end_btn_close",
+    "ksad_reward_order_end_btn_close",
+    "ksad_interstitial_close_outer",
+    "ksad_skip_view_skip",
+    "ksad_skip_icon",
+    "ksad_web_tip_close_btn",
+    "ksad_kwad_web_navi_close",
+    "ksad_auto_close_btn",
+    "ksad_top_toolbar_close_tip",
+    # 倍孜 BeiZi & ASNP (bsyad)
+    "beizi_reward_video_ad_end_car_close_tv",
+    "beizi_reward_video_ad_get_rewards_close_tv",
+    "beizi_interstitial_ad_close_iv",
+    "beizi_close",
+    "beizi_close_view",
+    "bsyad_plg_iv_ad_close",
+    "bsyad_plg_iv_close",
+    "bsyad_plg_iv_patch_close",
+    "bsyad_plg_tv_skip",
+    "bsyad_plg_btn_circle_skip",
+    # Sigmob
+    "sig_ad_close",
+    "sig_ad_rl_close",
+    "sig_native_video_back",
+    "sig_native_video_back_rl",
+    # 美数 Meishu
+    "ms_reward_close_button",
+    "ms_reward_close_button_parent",
+    "ms_reward_skip_button",
+    "ms_skipView",
+    "ms_skipView_container",
+    "ms_btn_close",
+    "ms_img_close",
+    "ms_interstitial_v2_close",
+    "ms_reward_back",
+    "ms_reward_back_layout",
+)
+
+# 6. 应用内落地页返回/关闭按钮（仅在停留满时长后点击）
+INAPP_LANDING_CLOSE_IDS = (
+    "ksad_kwad_web_navi_close",
+    "ksad_kwad_web_navi_back",
+    "beizi_download_appinfo_back",
+    "asnp_download_detail_back",
+    "ms_ic_back",
+)
+
+# 7. 各家 SDK 原生倒计时控件 ID
+COUNTDOWN_IDS = (
+    "beizi_reward_video_ad_get_rewards_close_tv",
+    "bsyad_plg_tv_countdown",
+    "bsyad_plg_btn_skip_countdown",
+    "ksad_video_count_down",
+    "ksad_total_count_down_text",
+    "ksad_reward_deep_task_count_down",
+    "ksad_skip_view_timer",
+    "sig_ad_timer",
+    "ms_instream_count_down",
+)
 
 
 def log(msg):
@@ -110,11 +233,15 @@ def node_center(node):
         r = getattr(node, attr, None)
         if r is not None:
             if hasattr(r, "centerX") and hasattr(r, "centerY"):
-                return int(r.centerX()), int(r.centerY())
+                cx, cy = int(r.centerX()), int(r.centerY())
+                if 0 <= cx <= SCREEN_W and 0 <= cy <= SCREEN_H and (cx > 0 or cy > 0):
+                    return cx, cy
             if all(hasattr(r, k) for k in ("left", "top", "right", "bottom")):
-                return int((r.left + r.right) / 2), int((r.top + r.bottom) / 2)
+                if r.right > r.left and r.bottom > r.top:
+                    return int((r.left + r.right) / 2), int((r.top + r.bottom) / 2)
             if isinstance(r, (list, tuple)) and len(r) == 4:
-                return int((r[0] + r[2]) / 2), int((r[1] + r[3]) / 2)
+                if r[2] > r[0] and r[3] > r[1]:
+                    return int((r[0] + r[2]) / 2), int((r[1] + r[3]) / 2)
     return None
 
 
@@ -156,10 +283,54 @@ def find_node_desc(desc_pattern):
         return None
 
 
+def find_node_id(short_id):
+    """按原生 resource-id 查找控件（兼容带包名前缀或不带前缀）"""
+    full_id = short_id if ":id/" in short_id else "{}:id/{}".format(cfg.APP_PKG, short_id)
+    try:
+        n = Selector().id(full_id).find()
+        if n is not None and node_center(n) is not None:
+            return n
+    except Exception:
+        pass
+    return None
+
+
+def find_first_node_by_ids(id_list):
+    """批量在当前页面控件树中按 ID 集合一次匹配（避免逐个多次遍历）"""
+    target_set = set()
+    for sid in id_list:
+        target_set.add(sid)
+        if ":id/" not in sid:
+            target_set.add("{}:id/{}".format(cfg.APP_PKG, sid))
+    try:
+        nodes = Selector(2).find_all(120)
+        if not nodes:
+            nodes = Selector(0).find_all(120)
+        if not nodes:
+            return None, ""
+        # 按 id_list 优先级返回第一个命中且可见的节点
+        found_map = {}
+        for n in nodes:
+            nid = getattr(n, "id", None) or getattr(n, "viewIdResourceName", None) or ""
+            nid = str(nid)
+            if not nid:
+                continue
+            short = nid.split(":id/")[-1] if ":id/" in nid else nid
+            if nid in target_set or short in target_set:
+                if node_center(n) is not None and short not in found_map:
+                    found_map[short] = n
+        for sid in id_list:
+            short = sid.split(":id/")[-1] if ":id/" in sid else sid
+            if short in found_map:
+                return found_map[short], short
+    except Exception:
+        pass
+    return None, ""
+
+
 def get_foreground_pkg():
     """获取当前前台应用包名（忽略 AScript 悬浮窗、系统状态栏、MIUI 底部手势条）"""
     ignore = {cfg.ASCRIPT_PKG, "com.android.systemui"}
-    # 优先用 mode=2（过滤系统控件）并检查主内容区域节点
     for mode in (2, 0):
         try:
             nodes = Selector(mode).find_all(60)
@@ -172,7 +343,6 @@ def get_foreground_pkg():
                     continue
                 pkg = str(pkg)
                 r = getattr(n, "rect", None)
-                # 忽略 MIUI 底部手势横条（通常在 y > 0.95*H 且高度 < 120px）
                 if pkg == "com.miui.home" and r is not None:
                     top = getattr(r, "top", 0)
                     bottom = getattr(r, "bottom", 0)
@@ -180,7 +350,6 @@ def get_foreground_pkg():
                         continue
                 counts[pkg] = counts.get(pkg, 0) + 1
             if counts:
-                # 若动漫共和国在主屏有节点且 MIUI 权限弹窗未出现，优先返回非 launcher 包名
                 if cfg.MIUI_SEC_PKG in counts:
                     return cfg.MIUI_SEC_PKG
                 non_home = {k: v for k, v in counts.items() if k != "com.miui.home"}
@@ -241,7 +410,6 @@ def handle_miui_permission_dialog(allow=True):
             click_node(btn, "MIUI弹窗-" + btn_txt)
             sleep_s(2.0)
             return True
-        # OCR 兜底
         items = ocr_all(rect=[0, ry(0.60), SCREEN_W, SCREEN_H])
         it = ocr_match(items, btn_txt)
         if it:
@@ -270,7 +438,6 @@ def dismiss_home_or_checkin_popup():
             click_node(close_btn, "关闭签到/奖励弹窗")
             sleep_s(1.5)
             return True
-        # 兜底：恭喜获得金币弹窗底部居中圆圈 X（约 0.50, 0.775）
         if find_node_text("恭喜获得金币"):
             log("未找到关闭控件，点击恭喜获得金币弹窗底部 X 兜底坐标")
             action.click(rx(0.50), ry(0.775))
@@ -292,7 +459,6 @@ def ensure_task_center(max_retry=6):
         if is_on_task_center():
             return True
 
-        # 如果停留在签到/恭喜获得金币弹窗上，先检查
         if find_node_text("每日签到领金币"):
             if find_node_text("今日已签到"):
                 dismiss_home_or_checkin_popup()
@@ -304,17 +470,21 @@ def ensure_task_center(max_retry=6):
             dismiss_home_or_checkin_popup()
             continue
 
-        # 首页或其他 Tab：点击底部「任务」Tab
         tab = find_node_text("^任务$")
         if tab:
             pos = node_center(tab)
             if pos and pos[1] > ry(0.88):
-                action.click(pos[0], pos[1] - 30)
-                log("点击底部「任务」Tab: ({}, {})".format(pos[0], pos[1] - 30))
+                action.click(pos[0], pos[1] - max(15, ry(0.011)))
+                log("点击底部「任务」Tab: ({}, {})".format(pos[0], pos[1] - max(15, ry(0.011))))
                 sleep_s(2.5)
                 continue
 
-        # 可能在开屏广告中，检查右上角跳过
+        # 可能在开屏广告中，先尝试原生跳过控件，再 OCR 顶栏
+        skip_node, skip_id = find_first_node_by_ids(("ksad_skip_view_skip", "bsyad_plg_tv_skip", "ms_skipView", "sig_ad_close"))
+        if skip_node:
+            click_node(skip_node, "开屏原生跳过-" + skip_id)
+            sleep_s(2.0)
+            continue
         top_ocr = ocr_all(rect=[0, 0, SCREEN_W, ry(0.18)])
         skip_it = ocr_match(top_ocr, r"跳过|关闭")
         if skip_it:
@@ -322,7 +492,6 @@ def ensure_task_center(max_retry=6):
             sleep_s(2.0)
             continue
 
-        # 兜底点击底部「任务」相对位置 (763/1220, 2620/2712)
         log("未直接识别到任务页，尝试点击底部任务 Tab 兜底坐标")
         action.click(rx(0.625), ry(0.966))
         sleep_s(2.5)
@@ -334,7 +503,7 @@ def parse_required_seconds(items):
     """从广告文案（如「看10秒可直接拿奖励」「浏览15秒」「体验8秒」）解析需要停留的秒数"""
     for it in items:
         txt = str(it.get("text", ""))
-        m = re.search(r"(?:看|浏览|体验|停留|试玩)\s*(\d+)\s*秒", txt)
+        m = re.search(r"(?:看|浏览|体验|停留|试玩)s*(d+)s*秒", txt)
         if m:
             sec = int(m.group(1))
             if 3 <= sec <= 60:
@@ -342,16 +511,46 @@ def parse_required_seconds(items):
     return cfg.DEFAULT_JUMP_STAY_SEC
 
 
+def extract_countdown_sec(items, top_bar_max_y):
+    """从原生倒计时控件或顶栏 OCR 中提取当前剩余倒计时秒数（用于检测倒计时是否停滞）"""
+    # 1. 优先读原生倒计时控件
+    cd_node, _ = find_first_node_by_ids(COUNTDOWN_IDS)
+    if cd_node is not None:
+        ntxt = str(getattr(cd_node, "text", "") or "")
+        m = re.search(r"(d+)s*[sS秒]", ntxt) or re.search(r"(d+)", ntxt)
+        if m:
+            val = int(m.group(1))
+            if 1 <= val <= 90:
+                return val
+    # 2. 从顶栏 OCR 提取
+    for it in items:
+        cy = int(it.get("center_y", 0))
+        if cy > top_bar_max_y:
+            continue
+        txt = str(it.get("text", "")).strip()
+        for pat in (
+            r"观看s*(d+)s*秒",
+            r"奖励将于s*(d+)s*[sS秒]",
+            r"(d+)s*[sS秒](?:后可领|可领|后|跳过)",
+            r"(?:跳过|再看)s*(d+)",
+            r"^(d{1,2})s*[sS秒]?$",
+        ):
+            m = re.search(pat, txt)
+            if m:
+                val = int(m.group(1))
+                if 1 <= val <= 90:
+                    return val
+    return None
+
+
 def watch_reward_ad(tag="广告"):
     """
-    通用多形态激励视频广告状态机：
-    - 兼容快手激励视频（KsRewardVideoActivity）及常见聚合广告形态
-    - 支持「看X秒可直接拿奖励 / 点击跳转拿奖励」主动跳转并停留满时长
-    - 支持 MIUI 权限弹窗（ConfirmStartActivity）自动点「本次允许」
-    - 支持多级第三方 App 跳转（美团/大众点评/抖音/淘宝等），不盲按返回键，
-      停留满时长后直接 system.open(APP_PKG) 拉回动漫共和国
-    - 支持纯倒计时 + 结束自动跳转第三方 App + 落地页关闭（跳过 / 关闭× / 右上角×）
-    - 支持二次挽留弹窗（继续观看 / 坚持退出）
+    全量 7 家广告 SDK 通用激励视频状态机：
+    - 兼容快手 KWAD / 倍孜 BeiZi (+ASNP bsyad) / Sigmob / 穿山甲 CSJ / 优量汇 GDT / 百度 MobAds / 美数 Meishu
+    - 原生控件 ID 优先 + OCR 兜底双通道识别关闭、跳过、挽留、提前领奖/加速弹窗
+    - 区分 BeiZi「提前领奖」弹窗的「残忍离开」（取消弹窗恢复倒计时）与普通退出挽留弹窗的「残忍离开」（放弃奖励）
+    - 内置通用倒计时停滞检测（连续 >=8s 倒计时不动自动排查遮罩弹窗或触发互动）
+    - 支持多级第三方 App 跳转、MIUI 权限弹窗、以及应用内落地页浏览与返回
     """
     log("开始观看{}...".format(tag))
     start_ts = time.time()
@@ -365,7 +564,12 @@ def watch_reward_ad(tag="广告"):
     ad_entered = False
     reload_clicks = 0
 
-    sleep_s(3.5)  # 等待广告加载
+    # 倒计时停滞监控状态
+    last_cd_val = None
+    last_cd_change_ts = time.time()
+    stall_recover_count = 0
+
+    sleep_s(3.5)
 
     while time.time() - start_ts < cfg.AD_MAX_TIMEOUT_SEC:
         pkg = get_foreground_pkg()
@@ -379,7 +583,7 @@ def watch_reward_ad(tag="广告"):
                 outside_start_ts = time.time()
             continue
 
-        # 2. 如果已跳出到第三方 App（美团、大众点评、淘宝、抖音、浏览器等，含多级跳转）
+        # 2. 如果已跳出到第三方 App（美团、大众点评、淘宝、抖音、浏览器、应用商店等，含多级跳转）
         if pkg and pkg != cfg.APP_PKG and pkg != cfg.ASCRIPT_PKG:
             ad_entered = True
             if outside_start_ts is None:
@@ -435,18 +639,36 @@ def watch_reward_ad(tag="广告"):
                 sleep_s(3.5)
                 continue
             elif btn_retry and not ad_entered and reload_clicks >= 2:
-                log("{} 多次重试仍无法加载广告（可能被代理/广告拦截规则拦截），跳过本条".format(tag))
+                log("{} 多次重试仍无法加载广告，跳过本条".format(tag))
                 return False
             elif ad_entered:
                 log("{} 已回到恭喜获得金币弹窗（耗时 {:.1f}s）".format(tag, elapsed_now))
                 STATS["ads_watched"] += 1
                 return True
 
-        # 4. 在广告页内：使用 OCR 识别全部文字（解决视频播放中 uiautomator 无法 idle 的问题）
+        # 3c. 原生控件快速通道（无需等 OCR，直接处理倍孜提前领奖弹窗、下载/次级弹窗）
+        priv_cancel, priv_id = find_first_node_by_ids(PRIVILEGE_CANCEL_IDS)
+        if priv_cancel is not None:
+            ad_entered = True
+            log("原生识别到倍孜/ASNP 提前领奖弹窗 [{}]，点击取消以恢复正常倒计时".format(priv_id))
+            click_node(priv_cancel, "取消提前领奖弹窗-" + priv_id)
+            last_cd_change_ts = time.time()
+            sleep_s(2.0)
+            continue
+
+        sub_dismiss, sub_id = find_first_node_by_ids(SUB_DIALOG_DISMISS_IDS)
+        if sub_dismiss is not None:
+            ad_entered = True
+            log("原生识别到广告内次级/下载弹窗 [{}]，关闭".format(sub_id))
+            click_node(sub_dismiss, "关闭次级弹窗-" + sub_id)
+            sleep_s(1.5)
+            continue
+
+        # 4. 在广告页内：使用 OCR 识别全部文字（解决视频播放中 uiautomator 无法 idle 或动态插件 UI 问题）
         items = ocr_all()
         all_txt = " | ".join(str(x.get("text", "")) for x in items[:20])
         if all_txt:
-            log("广告页 OCR: {}".format(all_txt[:140]))
+            log("广告页 OCR: {}".format(all_txt[:150]))
 
         # 4.0 若 OCR 看到「视频加载中」或半透明「恭喜获得金币」弹窗，不可误判为已回到任务中心
         if ocr_match(items, r"视频加载|广告加载|正在加载"):
@@ -470,54 +692,108 @@ def watch_reward_ad(tag="广告"):
         if not has_popup_ocr:
             ad_entered = True
 
-        # 4a. 检测是否已获得奖励
-        if ocr_match(items, r"已完成任务|恭喜获得奖励|已获得奖励|已成功领取|奖励已发放|奖励已领取|任务完成"):
+        # 4a. 检测是否已获得奖励（覆盖全部 7 家 SDK 与宿主悬浮条「已获得奖励 · 关闭 ×」）
+        if ocr_match(
+            items,
+            r"已完成任务|已完成观看任务|恭喜获得奖励|恭喜已获得奖励|恭喜提前获得奖励|已经获得奖励|已获得奖励|已成功领取|奖励已发放|奖励已领取|已领取奖励|任务完成|领取成功|试玩时长达标",
+        ):
             if not reward_earned:
                 log("检测到奖励已达成！")
                 reward_earned = True
 
-        # 4b. 检测二次挽留弹窗
-        if ocr_match(items, r"放弃奖励|残忍离开|坚持退出|确认关闭|继续观看"):
-            if not reward_earned:
-                cont = ocr_match(items, r"继续观看|继续领取|再看")
-                if cont:
-                    click_ocr(cont, "挽留弹窗-继续观看")
-                    sleep_s(2.0)
-                    continue
-            else:
-                leave = ocr_match(items, r"坚持退出|残忍离开|放弃|确认关闭|关闭")
-                if leave:
-                    click_ocr(leave, "挽留弹窗-退出")
-                    sleep_s(2.0)
-                    continue
+        # 4a2. 宿主自带顶栏「已获得奖励 · 关闭 ×」直接点即可安全关闭
+        if reward_earned:
+            host_done_btn = ocr_match(items, r"已获得奖励.{0,4}关闭", max_y=top_bar_max_y)
+            if host_done_btn:
+                click_ocr(host_done_btn, "宿主悬浮条-已获得奖励关闭")
+                sleep_s(2.5)
+                continue
 
-        # 4c. 奖励未达成时：检测「必须点击跳转拿奖励」提示（如快手「看10秒可直接拿奖励 / 点击跳转拿奖励」）
+        # 4b0. 倍孜 / ASNP「提前领奖 / 获取加速机会」弹窗 OCR 兜底（防止原生 ID 未取到时卡死）
+        is_privilege_popup = bool(
+            ocr_match(items, r"[提堤]前领[奖獎]|继续领[奖獎]|机会只有一次|抓住机会.{0,4}领取奖励|获取加速机会|点击进入浏览s*d+s*秒")
+        )
+        if not reward_earned and is_privilege_popup:
+            # 优先点弹窗底部的「残忍离开」关闭提前领奖弹窗，安全恢复主视频倒计时（不跳出不卡 WebView）
+            cancel_priv = ocr_match(items, r"残忍离开|暂不需要|放弃加速|关闭弹窗")
+            if cancel_priv:
+                log("OCR 识别到提前领奖遮罩弹窗，点击「{}」关闭遮罩并恢复正常倒计时".format(cancel_priv.get("text", "")))
+                click_ocr(cancel_priv, "OCR-取消提前领奖弹窗")
+                last_cd_change_ts = time.time()
+                sleep_s(2.0)
+                continue
+
+        # 4b. 检测普通退出挽留弹窗（覆盖快手/Sigmob/穿山甲/优量汇/百度/ASNP）
+        # 注意：前面 4b0 已排除倍孜提前领奖弹窗，此处遇到的「残忍离开/放弃奖励/坚持退出」才是真正的退出挽留弹窗
+        if not is_privilege_popup:
+            if not reward_earned:
+                cont_node, cont_id = find_first_node_by_ids(RETENTION_CONTINUE_IDS)
+                if cont_node is not None:
+                    click_node(cont_node, "原生挽留-继续观看-" + cont_id)
+                    sleep_s(2.0)
+                    continue
+                if ocr_match(items, r"放弃奖励|要放弃领取|确认要离开|残忍离开|坚持退出|继续观看|留下看看|再看.*秒可得"):
+                    cont = ocr_match(items, r"继续观看|留下看看|继续领取|继续体验|再看")
+                    if cont:
+                        click_ocr(cont, "挽留弹窗-继续观看")
+                        sleep_s(2.0)
+                        continue
+            else:
+                # 奖励已拿到后，若弹出「再看一个获取更多奖励 / 是否要继续观看视频」挽留框，果断退出
+                exit_node, exit_id = find_first_node_by_ids(RETENTION_EXIT_IDS)
+                if exit_node is not None:
+                    click_node(exit_node, "原生挽留-已领奖退出-" + exit_id)
+                    sleep_s(2.0)
+                    continue
+                if ocr_match(items, r"再看一个|是否要继续观看|放弃奖励|残忍离开|坚持退出|关闭广告|确认关闭"):
+                    leave = ocr_match(items, r"坚持退出|残忍离开|关闭广告|放弃|确认关闭|直接退出|退出")
+                    if leave:
+                        click_ocr(leave, "挽留弹窗-已领奖退出")
+                        sleep_s(2.0)
+                        continue
+
+        # 4c. 奖励未达成时：检测「必须点击跳转/浏览拿奖励」提示
+        # 覆盖快手（「点击跳转拿奖励 / 点击下载拿奖励」）和 ASNP（「点击浏览N秒可获得奖励 / 点击可获得奖励」）
         if not reward_earned and jump_done_count < 2:
-            jump_btn = ocr_match(
+            must_click_prompt = ocr_match(
                 items,
-                r"点击.{0,4}拿奖励|点击.{0,4}领奖励|点击跳转|点击体验|去体验|立即体验|点击前往",
-                min_y=ry(0.25),
-                max_y=ry(0.85),
+                r"点击.{0,4}拿奖励|点击.{0,4}领奖励|点击浏览s*d+s*秒|点击继续浏览s*d+s*秒|点击可获得奖励|点击广告领取奖励|需要浏览页面才能领取奖励",
             )
-            if jump_btn:
+            if must_click_prompt:
+                jump_btn = ocr_match(
+                    items,
+                    r"点击.{0,4}拿奖励|点击.{0,4}领奖励|点击跳转|点击体验|去体验|立即体验|点击前往|点击浏览|查看详情",
+                    min_y=ry(0.20),
+                    max_y=ry(0.92),
+                ) or must_click_prompt
                 jump_stay_sec = parse_required_seconds(items)
                 intentional_jump = True
-                log("识别到需点击跳转广告，要求停留 {}s，主动点击跳转".format(jump_stay_sec))
+                log("识别到强制互动跳转广告，要求停留 {}s，主动点击跳转".format(jump_stay_sec))
                 click_ocr(jump_btn, "点击跳转拿奖励")
                 sleep_s(3.0)
                 continue
 
-        # 4d. 奖励已达成，或进入落地卡片页（有「查看详情」「立即打开」「点击跳转继续体验」）：尝试关闭广告
+        # 4d. 奖励已达成，或进入落地卡片页：优先用原生关闭控件，再 OCR 顶栏，最后兜底坐标
         is_landing_card = bool(
             ocr_match(items, r"点击跳转继续体验|返回看视频")
             or (ocr_match(items, r"查看详情") and ocr_match(items, r"立即打开"))
         )
         if reward_earned or is_landing_card:
-            # 优先点右上角「跳过」（兼容 OCR 把「看10秒可直接拿奖励 跳过」合并成一个框的情况）
+            # 1) 原生关闭/跳过控件（排除仍带倒计时数字的 beizi_reward_video_ad_get_rewards_close_tv）
+            close_node, close_id = find_first_node_by_ids(AD_CLOSE_IDS)
+            if close_node is not None:
+                ntxt = str(getattr(close_node, "text", "") or "")
+                still_counting = (not reward_earned) and bool(re.search(r"d+s*[sS秒]", ntxt))
+                if not still_counting:
+                    click_node(close_node, "原生关闭-" + close_id)
+                    sleep_s(2.5)
+                    continue
+
+            # 2) OCR 顶栏「跳过」
             skip_btn = ocr_match(items, r"跳过$", max_y=top_bar_max_y)
             if skip_btn:
                 txt = str(skip_btn.get("text", "")).strip()
-                if len(txt) <= 3:
+                if len(txt) <= 4:
                     click_ocr(skip_btn, "广告顶栏-跳过")
                 else:
                     sx, sy = rx(0.889), int(skip_btn.get("center_y", ry(0.074)))
@@ -526,22 +802,28 @@ def watch_reward_ad(tag="广告"):
                 sleep_s(2.5)
                 continue
 
-            # 其次点左上角「关闭」
+            # 3) OCR 顶栏「关闭」（含宿主左上角「关闭 ×」）
             close_txt = ocr_match(items, r"关闭", max_y=top_bar_max_y)
             if close_txt:
                 click_ocr(close_txt, "广告顶栏-关闭")
                 sleep_s(2.5)
                 continue
 
-            # 其次点顶栏右侧 X / ×
+            # 4) OCR 顶栏 X / ×
             x_btn = ocr_match(items, r"^[xX×✕✖]$", max_y=top_bar_max_y)
             if x_btn:
                 click_ocr(x_btn, "广告顶栏-X")
                 sleep_s(2.5)
                 continue
 
-            # 兜底：实测快手落地页右上角 × 位于 (1120, 265) / (0.918, 0.098)，顶栏跳过位于 (1085, 200) / (0.889, 0.074)
-            log("奖励已达成但未 OCR 到关闭文字，点击右上角关闭兜底坐标")
+            # 5) 兜底：右上角 × 与 顶栏右侧跳过区，以及应用内落地页返回按钮
+            land_btn, land_id = find_first_node_by_ids(INAPP_LANDING_CLOSE_IDS)
+            if land_btn is not None:
+                click_node(land_btn, "落地页关闭-" + land_id)
+                sleep_s(2.0)
+                continue
+
+            log("奖励已达成但未识别到关闭按钮，点击右上角关闭兜底坐标")
             action.click(rx(0.918), ry(0.098))
             sleep_s(2.0)
             if not is_on_task_center() and not find_node_text("每日签到领金币"):
@@ -549,14 +831,49 @@ def watch_reward_ad(tag="广告"):
                 sleep_s(2.0)
             continue
 
-        # 4e. 仍在倒计时播放中：观察左上角纯倒计时或等待
-        if time.time() - start_ts > 35:
-            # 超过 35 秒仍未出现完成提示，尝试检测顶栏是否有可关闭的「跳过」/「关闭」
+        # 4e. 通用倒计时停滞检测（防任意未知 SDK 中途弹窗把倒计时冻住）
+        cur_cd = extract_countdown_sec(items, top_bar_max_y)
+        now_ts = time.time()
+        if cur_cd is not None:
+            if cur_cd != last_cd_val:
+                last_cd_val = cur_cd
+                last_cd_change_ts = now_ts
+            elif now_ts - last_cd_change_ts >= 8.0 and stall_recover_count < 4:
+                stall_recover_count += 1
+                log("检测到倒计时停滞在 {}s 已达 {:.1f}s（第{}次恢复），自动排查遮罩弹窗...".format(
+                    cur_cd, now_ts - last_cd_change_ts, stall_recover_count
+                ))
+                last_cd_change_ts = now_ts
+                # 优先检查继续/取消/关闭遮罩类按钮，其次检查互动按钮
+                recover_btn = (
+                    ocr_match(items, r"继续观看|留下看看|继续体验|暂不|取消|知道了|我知道了")
+                    or ocr_match(items, r"残忍离开", min_y=ry(0.55))
+                    or ocr_match(items, r"点击跳转|点击浏览|点击下载|去看看|立即查看", min_y=ry(0.35), max_y=ry(0.85))
+                )
+                if recover_btn:
+                    click_ocr(recover_btn, "倒计时停滞恢复")
+                    sleep_s(2.5)
+                    continue
+        else:
+            # 顶栏已无倒计时数字
+            last_cd_val = None
+
+        # 4f. 超时兜底：仅当超过 45 秒，或超过 35 秒且顶栏已无倒计时数字时，才尝试点击顶栏跳过/关闭
+        elapsed_play = time.time() - start_ts
+        if elapsed_play > 45 or (elapsed_play > 35 and cur_cd is None):
+            close_node, close_id = find_first_node_by_ids(AD_CLOSE_IDS)
+            if close_node is not None:
+                ntxt = str(getattr(close_node, "text", "") or "")
+                if not re.search(r"d+s*[sS秒]", ntxt) or elapsed_play > 55:
+                    log("播放超 {:.0f}s，尝试点击原生关闭 [{}]".format(elapsed_play, close_id))
+                    click_node(close_node, "超时原生关闭-" + close_id)
+                    sleep_s(2.5)
+                    continue
             skip_btn = ocr_match(items, r"跳过|关闭", max_y=top_bar_max_y)
             if skip_btn:
                 txt = str(skip_btn.get("text", "")).strip()
-                log("播放超35秒，尝试点击顶栏 [{}]".format(txt))
-                if "跳过" in txt and len(txt) > 3:
+                log("播放超 {:.0f}s 且无倒计时，尝试点击顶栏 [{}]".format(elapsed_play, txt))
+                if "跳过" in txt and len(txt) > 4:
                     action.click(rx(0.889), int(skip_btn.get("center_y", ry(0.074))))
                 else:
                     click_ocr(skip_btn, "超时尝试关闭")
@@ -591,11 +908,9 @@ def do_daily_checkin():
         log("未能进入任务中心，跳过签到")
         return
 
-    # 先确保日常任务区可见
     if not find_node_text("每日签到"):
         scroll_task_page("down")
 
-    # 检查是否已完全签到（卡片为「已签」且日常任务按钮为「已签到」）
     btn_signed = find_node_text("^已签到$")
     btn_double_card = find_node_text("^翻倍$")
     btn_signin = find_node_text("^签到$")
@@ -606,7 +921,6 @@ def do_daily_checkin():
         STATS["checkin_double_done"] = True
         return
 
-    # 点击「签到」或「翻倍」打开签到弹窗
     if btn_signin:
         click_node(btn_signin, "日常任务-签到")
         sleep_s(2.5)
@@ -614,24 +928,20 @@ def do_daily_checkin():
         click_node(btn_double_card, "签到卡片-翻倍")
         sleep_s(2.5)
     else:
-        # 尝试点击顶部「今天」卡片
         today_node = find_node_text("^今天$")
         if today_node:
             click_node(today_node, "签到卡片-今天")
             sleep_s(2.5)
 
-    # 若当前已经打开「恭喜获得金币 / 看视频再领」弹窗，直接继续翻倍广告
     if find_node_text("恭喜获得金币") and find_node_text("看视频再领"):
         STATS["checkin_done"] = True
     else:
-        # 在签到弹窗内：先点「立即签到」
         btn_now = find_node_text("立即签到")
         if btn_now:
             click_node(btn_now, "弹窗-立即签到")
             STATS["checkin_done"] = True
             sleep_s(3.0)
 
-    # 签到后检测「看视频再领 XX 金币」
     btn_video_again = find_node_text("看视频再领")
     if btn_video_again and not reached_ad_limit():
         click_node(btn_video_again, "弹窗-看视频再领")
@@ -639,7 +949,6 @@ def do_daily_checkin():
             STATS["checkin_double_done"] = True
         sleep_s(2.0)
 
-    # 关闭签到弹窗
     dismiss_home_or_checkin_popup()
 
 
@@ -660,17 +969,15 @@ def do_svip_videos():
             return
         dismiss_home_or_checkin_popup()
 
-        # 若看不到 SVIP 模块，向上滑
         if not find_node_text("领SVIP"):
             scroll_task_page("up")
             if not find_node_text("领SVIP"):
                 scroll_task_page("down")
 
-        if find_node_text(r"今日已看\s*3/3"):
+        if find_node_text(r"今日已看s*3/3"):
             log("「看视频 领SVIP 尊享」已达成 3/3，全部完成！")
             return
 
-        # 在「看视频 领SVIP」卡片内找文字正好为「看视频」的按钮
         svip_header = find_node_text("领SVIP")
         header_y = node_center(svip_header)[1] if svip_header and node_center(svip_header) else ry(0.30)
         btns = find_all_nodes_text("^看视频$")
@@ -711,7 +1018,6 @@ def find_row_button_by_title(title_text, btn_text="去观看"):
         if not b_pos:
             continue
         dy = abs(b_pos[1] - ty)
-        # 实测标题 Y 与同行业务按钮 Y 差约 30px，限制在 90px 以内确保绝不跨行
         if dy < max(55, ry(0.055)) and b_pos[0] > rx(0.65) and dy < best_dy:
             best = b
             best_dy = dy
@@ -735,19 +1041,16 @@ def do_coin_ads():
             return
         dismiss_home_or_checkin_popup()
 
-        # 确保「看广告领金币」在屏幕内
         if not find_node_text("看广告领金币"):
             scroll_task_page("down")
             if not find_node_text("看广告领金币"):
                 scroll_task_page("up")
 
-        # 检查是否已完成（右侧按钮不是「去观看」，或进度已 3/3）
         btn = find_row_button_by_title("看广告领金币", "去观看")
         if not btn:
             log("「看广告领金币」已无「去观看」按钮（已全部完成）")
             return
 
-        # 额外确认同区域进度不是 (3/3)
         title_node = find_node_text("看广告领金币")
         t_pos = node_center(title_node) if title_node else None
         if t_pos:
@@ -783,6 +1086,19 @@ def main():
     ))
     log("排除任务（不做）: {}".format(", ".join(cfg.EXCLUDED_TASKS)))
 
+    # 若启动时已经停在激励广告/提前领奖弹窗上，先把当前广告处理完，避免卡在广告页进不了任务中心
+    priv_boot, _ = find_first_node_by_ids(PRIVILEGE_CANCEL_IDS + COUNTDOWN_IDS)
+    try:
+        boot_items = ocr_all()
+    except Exception:
+        boot_items = []
+    if (
+        priv_boot is not None
+        or ocr_match(boot_items, r"[提堤]前领[奖獎]|继续领[奖獎]|观看s*d+s*秒广告|奖励将于s*d+|点击跳转拿奖励|点击下载拿奖励|残忍离开")
+    ) and not ocr_match(boot_items, r"日常任务"):
+        log("启动时检测到未完成的激励广告页面，先继续处理当前广告")
+        watch_reward_ad("启动时广告")
+
     if not ensure_task_center():
         log("错误：无法进入动漫共和国「任务中心」，结束运行")
         return
@@ -799,5 +1115,6 @@ def _run_safe():
         main()
     except Exception:
         log("未捕获异常:\n" + traceback.format_exc())
+
 
 _run_safe()

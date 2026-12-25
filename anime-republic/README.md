@@ -1,6 +1,6 @@
 # Anime Republic Daily Task Script (Android AScript)
 
-自动化运行「动漫共和国」（`com.sdmnfowa.soad.p1`）的 Android AScript 每日任务脚本，已实测于 Redmi 24090RA29C（Android 16，`1220x2712`）。
+自动化运行「动漫共和国」（`com.sdmnfowa.soad.p1`）的 Android AScript 每日任务脚本，已双端实测兼容 **Redmi 24090RA29C**（Android 16，`1220×2712`）与 **MuMu 12 模拟器**（`720×1280`）。
 
 ## 自动化范围（严格限定）
 
@@ -15,13 +15,15 @@
 - `看广告解锁下载`
 
 ## 广告状态机特性
-- **控件 + OCR 混合识别**：常规界面使用 `Selector`，视频广告播放页（`KsRewardVideoActivity` 等，`uiautomator` 无法 idle）自动通过 ML Kit OCR 识别文案与按钮。
-- **中途强制点击跳转**：自动识别「看10秒可直接拿奖励 / 点击跳转拿奖励」等提示，解析所需停留秒数并主动点击跳转。
-- **MIUI / HyperOS 权限弹窗处理**：自动识别 `com.miui.securitycenter` 启动应用确认框，主动跳转时点「本次允许」。
-- **多级第三方 App 跳转拉回**：跳转美团、大众点评等第三方 App 后不盲按返回键，停留满时长后直接通过 `system.open("com.sdmnfowa.soad.p1")` 拉回主程序。
-- **完成态与落地页关闭**：识别「已完成任务 / 恭喜获得奖励」后优先点击顶栏「跳过」/「关闭」/右上角 `×`，不误点「点击跳转继续体验」。
+- **全量 7 家广告 SDK 静态拆包适配**：已完成 `dm.apk` 静态扫描，覆盖 ToBid/WindMill、BeiZi Fusion、GroMore 三套聚合层及快手 KWAD、倍孜 BeiZi（+ASNP）、Sigmob、穿山甲 CSJ、优量汇 GDT、百度百青藤、美数 Meishu 全部 7 家广告联盟，详见 [AD_SDKS.md](./AD_SDKS.md)。
+- **原生控件 ID + OCR 双通道识别**：常规界面与支持原生控件树的广告使用 `Selector`（批量 ID 优先匹配），动态插件与视频播放中自动通过 ML Kit OCR 识别文案与按钮。
+- **精准区分提前领奖弹窗与退出挽留弹窗**：识别倍孜 BeiZi「点击进入浏览5秒 提前领奖」遮罩并安全取消以恢复倒计时，同时保护快手/Sigmob/穿山甲退出挽留框不误放弃奖励。
+- **通用倒计时停滞防卡死**：持续监测顶栏倒计时秒数，连续停滞 `>= 8s` 自动排查遮罩弹窗或触发互动恢复。
+- **MIUI / HyperOS 权限弹窗与多级跳转拉回**：自动处理 `com.miui.securitycenter` 启动确认框，跳转美团/大众点评/浏览器等第三方 App 停留满时长后直接通过 `system.open("com.sdmnfowa.soad.p1")` 拉回主程序。
+- **双端动态分辨率适配**：启动时动态读取屏幕宽高，所有坐标与容差均按比例计算。
 
 ## 文件说明
-- `__init__.py`：主入口与状态机
+- `__init__.py`：主入口与全量广告 SDK 通用状态机
 - `config.py`：任务开关、排除列表、超时与试跑上限（`MAX_ADS_PER_RUN`）
+- `AD_SDKS.md`：`dm.apk` 广告 SDK 全量扫描清单、控件 ID / 文案表与弹窗处理策略
 - `README.md`：使用说明

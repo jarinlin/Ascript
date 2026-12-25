@@ -40,6 +40,15 @@ STATS = {
     "svip_watched": 0,
     "coin_ads_watched": 0,
     "watch_reward": "未开启",
+    # 当日真实状态（区别于本轮执行数）：already_done=进入时当天就已完成；done=结束时当天已完成
+    "checkin_already_done": False,
+    "svip_already_done": False,
+    "svip_done": False,
+    "coin_already_done": False,
+    "coin_done": False,
+    "watch_already_done": False,
+    "watch_done": False,
+    "watch_segments": 0,
 }
 
 # ============== 全量广告 SDK 原生控件 ID 表（静态拆包 dm.apk 提取） ==============
@@ -902,6 +911,34 @@ def scroll_task_page(direction="down"):
     sleep_s(1.5)
 
 
+def _calendar_shows_today_signed():
+    """任务中心顶部签到日历：出现「已连签 N 天」且「第N天」下方标记为「已签」，说明今天已签到"""
+    streak = None
+    for n in find_all_nodes_text("已连签"):
+        mm = re.search(r"已连签\s*(\d+)\s*天", str(getattr(n, "text", "") or ""))
+        if mm:
+            streak = int(mm.group(1))
+            break
+    if not streak:
+        return False
+    day = find_node_text("^第{}天$".format(streak))
+    dp = node_center(day) if day else None
+    if not dp:
+        return False
+    for n in find_all_nodes_text("^已签$"):
+        pos = node_center(n)
+        if pos and abs(pos[0] - dp[0]) <= rx(0.08) and pos[1] > dp[1]:
+            return True
+    return False
+
+
+def _mark_checkin_already_done(reason):
+    log("今日已完成签到及翻倍（{}），跳过".format(reason))
+    STATS["checkin_done"] = True
+    STATS["checkin_double_done"] = True
+    STATS["checkin_already_done"] = True
+
+
 def do_daily_checkin():
     """任务组 1：每日签到 + 签到后「看视频再领」翻倍广告"""
     if not cfg.ENABLE_CHECKIN:
@@ -911,18 +948,37 @@ def do_daily_checkin():
         log("未能进入任务中心，跳过签到")
         return
 
-    if not find_node_text("每日签到"):
-        scroll_task_page("down")
-
+    # 日常任务区「每日签到」卡片右侧按钮为「已签到」=> 签到与翻倍均已完成
     btn_signed = find_node_text("^已签到$")
     btn_double_card = find_node_text("^翻倍$")
     btn_signin = find_node_text("^签到$")
 
     if btn_signed and not btn_double_card:
-        log("今日已完成签到及翻倍，跳过")
-        STATS["checkin_done"] = True
-        STATS["checkin_double_done"] = True
+        _mark_checkin_already_done("日常任务卡片「已签到」")
         return
+
+    # 停在顶部时只能看到签到日历，看不到日常任务卡片的「已签到」按钮；
+    # 先用顶部日历判断，再向下滚动到日常任务区核对卡片按钮状态
+    if not btn_double_card and not btn_signin:
+        calendar_signed = _calendar_shows_today_signed()
+        if calendar_signed or not find_node_text("每日签到领金币"):
+            scroll_task_page("down")
+            btn_signed = find_node_text("^已签到$")
+            btn_double_card = find_node_text("^翻倍$")
+            btn_signin = find_node_text("^签到$")
+            if btn_signed and not btn_double_card:
+                _mark_checkin_already_done("日常任务卡片「已签到」")
+                return
+        if calendar_signed and not btn_double_card and not btn_signin:
+            _mark_checkin_already_done("顶部签到日历显示今日已签")
+            return
+        if not btn_signed and not btn_double_card and not btn_signin and not find_node_text("每日签到"):
+            scroll_task_page("up")
+            if _calendar_shows_today_signed():
+                _mark_checkin_already_done("顶部签到日历显示今日已签")
+                return
+            btn_double_card = find_node_text("^翻倍$")
+            btn_signin = find_node_text("^签到$")
 
     if btn_signin:
         click_node(btn_signin, "日常任务-签到")
@@ -977,8 +1033,11 @@ def do_svip_videos():
             if not find_node_text("领SVIP"):
                 scroll_task_page("down")
 
-        if find_node_text(r"今日已看s*3/3"):
-            log("「看视频 领SVIP 尊享」已达成 3/3，全部完成！")
+        if find_node_text(r"今日已看\s*3\s*/\s*3") or _svip_cards_all_claimed():
+            log("「看视频 领SVIP 尊享」今日已完成 (3/3)，跳过")
+            if round_idx == 1:
+                STATS["svip_already_done"] = True
+            STATS["svip_done"] = True
             return
 
         svip_header = find_node_text("领SVIP")
@@ -992,13 +1051,66 @@ def do_svip_videos():
                 break
 
         if not target:
-            log("未找到可用的 SVIP「看视频」按钮（可能已全部领取）")
+            log("未找到可用的 SVIP「看视频」按钮（今日已全部领取）")
+            if round_idx == 1:
+                STATS["svip_already_done"] = True
+            STATS["svip_done"] = True
             return
 
         click_node(target, "SVIP-看视频(第{}轮)".format(round_idx))
         if watch_reward_ad("SVIP 广告 #{}".format(round_idx)):
             STATS["svip_watched"] += 1
         sleep_s(2.0)
+
+
+
+def _node_bounds(node):
+    """返回控件 (left, top, right, bottom)，读不到返回 None"""
+    if node is None:
+        return None
+    for attr in ("rect", "bounds"):
+        r = getattr(node, attr, None)
+        if r is None:
+            continue
+        if all(hasattr(r, k) for k in ("left", "top", "right", "bottom")):
+            if r.right > r.left and r.bottom > r.top:
+                return int(r.left), int(r.top), int(r.right), int(r.bottom)
+        if isinstance(r, (list, tuple)) and len(r) == 4 and r[2] > r[0] and r[3] > r[1]:
+            return int(r[0]), int(r[1]), int(r[2]), int(r[3])
+    return None
+
+
+def _svip_cards_all_claimed():
+    """SVIP 标题下方的 3 张奖励卡均为「已领取」时视为今日已完成"""
+    header = find_node_text("领SVIP")
+    hp = node_center(header) if header else None
+    if not hp:
+        return False
+    claimed = 0
+    for n in find_all_nodes_text("^已领取$"):
+        p = node_center(n)
+        if p and hp[1] < p[1] < hp[1] + ry(0.20):
+            claimed += 1
+    return claimed >= 3
+
+
+def _coin_row_done():
+    """「看广告领金币」同一行显示 (3/3) 或右侧为「已完成」/「已领取」"""
+    title = find_node_text("^看广告领金币$") or find_node_text("看广告领金币")
+    tp = node_center(title) if title else None
+    if not tp:
+        return False
+    tol = max(65, ry(0.06))
+    for n in find_all_nodes_text(r"\(?\s*3\s*/\s*3\s*\)?"):
+        p = node_center(n)
+        if p and abs(p[1] - tp[1]) < tol and p[0] < rx(0.65):
+            return True
+    for label in ("已完成", "已领取", "已发放"):
+        for n in find_all_nodes_text("^" + label + "$"):
+            p = node_center(n)
+            if p and p[0] > rx(0.65) and abs(p[1] - tp[1]) < max(55, ry(0.055)):
+                return True
+    return False
 
 
 def find_row_button_by_title(title_text, btn_text="去观看"):
@@ -1049,9 +1161,19 @@ def do_coin_ads():
             if not find_node_text("看广告领金币"):
                 scroll_task_page("up")
 
+        if _coin_row_done():
+            log("「看广告领金币」今日已完成 (3/3)，跳过")
+            if round_idx == 1:
+                STATS["coin_already_done"] = True
+            STATS["coin_done"] = True
+            return
+
         btn = find_row_button_by_title("看广告领金币", "去观看")
         if not btn:
-            log("「看广告领金币」已无「去观看」按钮（已全部完成）")
+            log("「看广告领金币」已无「去观看」按钮（今日已全部完成）")
+            if round_idx == 1:
+                STATS["coin_already_done"] = True
+            STATS["coin_done"] = True
             return
 
         title_node = find_node_text("看广告领金币")
@@ -1167,10 +1289,17 @@ def locate_watch_reward_card(max_scroll=4):
     return find_node_text("^看视频领奖励$")
 
 
+WATCH_REWARD_DONE_BUTTONS = ("已发放", "已完成", "已领取", "已完成领取")
+WATCH_REWARD_BUTTONS = ("已发放", "已完成", "已领取", "已完成领取", "领取", "去观看")
+
+
 def read_watch_reward_state():
     """
     读取「看视频领奖励」卡片状态：
-    返回 dict(watched, target, button, button_node)；button 为 去观看/领取/已完成/已领取/""。
+    返回 dict(watched, target, button, button_node)；button 为 去观看/领取/已发放/已完成/已领取/""。
+    满 60 分钟后奖励会自动发放，右侧按钮显示「已发放」。
+    右侧按钮只在本卡片自身的纵向范围内查找（标题行到「今日已观看」行），
+    避免串到上一行「看广告解锁下载」的「去观看」。
     """
     state = {"watched": None, "target": int(_cfg("WATCH_REWARD_TARGET_MINUTES", 60)), "button": "", "button_node": None}
     title = locate_watch_reward_card()
@@ -1179,17 +1308,24 @@ def read_watch_reward_state():
         return state
     tp = node_center(title)
     ty = tp[1] if tp else ry(0.82)
-    band = max(90, ry(0.075))
+    tb = _node_bounds(title)
+    title_top = tb[1] if tb else ty - max(15, ry(0.012))
+    title_bottom = tb[3] if tb else ty + max(15, ry(0.012))
 
     prog_re = re.compile(r"今日已观看\s*(\d+)\s*/\s*(\d+)")
+    prog_bounds = None
+    prog_y = None
+    near = max(90, ry(0.075))
     for n in _all_nodes():
         txt = str(getattr(n, "text", "") or "")
         m = prog_re.search(txt)
         if m:
             p = node_center(n)
-            if p is None or abs(p[1] - ty) < band * 1.5:
+            if p is None or (title_top - near * 0.3 <= p[1] <= title_bottom + near * 1.2):
                 state["watched"] = int(m.group(1))
                 state["target"] = int(m.group(2))
+                prog_bounds = _node_bounds(n)
+                prog_y = p[1] if p else None
                 break
     if state["watched"] is None:
         for it in ocr_all():
@@ -1199,20 +1335,34 @@ def read_watch_reward_state():
                 state["target"] = int(m.group(2))
                 break
 
+    # 本卡片纵向范围：从标题顶部略向上，到「今日已观看」行底部略向下；
+    # 找不到进度行时，按标题向下约一行副标题的高度估算。
+    pad = max(10, ry(0.010))
+    band_top = title_top - pad
+    if prog_bounds:
+        band_bottom = max(prog_bounds[3], title_bottom) + pad
+    elif prog_y is not None and prog_y > ty:
+        band_bottom = prog_y + max(16, ry(0.014)) + pad
+    else:
+        band_bottom = title_bottom + max(46, ry(0.040))
+
+    def _in_card(bp):
+        return bp and bp[0] > rx(0.65) and band_top <= bp[1] <= band_bottom
+
     best_dy = 9999
-    for label in ("领取", "去观看", "已完成", "已领取", "已完成领取"):
+    for label in WATCH_REWARD_BUTTONS:
         for b in find_all_nodes_text("^" + label + "$"):
             bp = node_center(b)
-            if not bp or bp[0] < rx(0.65):
+            if not _in_card(bp):
                 continue
             dy = abs(bp[1] - ty)
-            if dy < band and dy < best_dy:
+            if dy < best_dy:
                 best_dy = dy
                 state["button"] = label
                 state["button_node"] = b
     if not state["button"]:
-        items = ocr_all(rect=[rx(0.65), max(0, ty - band), SCREEN_W, min(SCREEN_H, ty + band)])
-        for label in ("已完成", "已领取", "领取", "去观看"):
+        items = ocr_all(rect=[rx(0.65), max(0, int(band_top)), SCREEN_W, min(SCREEN_H, int(band_bottom))])
+        for label in WATCH_REWARD_BUTTONS:
             it = ocr_match(items, "^" + label + "$")
             if it:
                 state["button"] = label
@@ -1220,6 +1370,22 @@ def read_watch_reward_state():
     log("「看视频领奖励」状态: 今日已观看 {} / {} 分钟，按钮 [{}]".format(
         state["watched"], state["target"], state["button"] or "未识别"))
     return state
+
+
+def _watch_reward_is_done(state):
+    return state.get("button") in WATCH_REWARD_DONE_BUTTONS
+
+
+def _watch_reward_full(state):
+    w, t = state.get("watched"), state.get("target")
+    return w is not None and t is not None and w >= t
+
+
+def _record_watch_reward(state, suffix=""):
+    if state.get("watched") is not None:
+        STATS["watch_reward"] = "{}/{} 分钟".format(state["watched"], state["target"])
+    if suffix:
+        STATS["watch_reward"] = str(STATS.get("watch_reward", "")) + "（" + suffix + "）"
 
 
 def claim_watch_reward(state):
@@ -1440,7 +1606,8 @@ def do_watch_reward_60min():
     """
     可选任务：看视频领奖励（累计观看 60 分钟 +60 金币）。
     每次进入首页「热播榜」第一名播放；分段挂机后回任务中心核验进度，
-    未满则按剩余分钟补播，直到 60/60 并领取成功（或显示已完成/已领取）。
+    未满则按剩余分钟补播，直到 60/60 且奖励已发放（按钮「已发放」，满额自动发放）
+    或已领取（或显示已完成/已领取）。
     """
     if not _cfg("ENABLE_WATCH_REWARD_60MIN", False):
         log("「看视频领奖励（60 分钟）」开关未开启，跳过")
@@ -1451,6 +1618,7 @@ def do_watch_reward_60min():
     max_rounds = int(_cfg("WATCH_REWARD_MAX_ROUNDS", 8))
     start = time.time()
     hard_limit = start + (target_default + 40) * 60
+    full_checks = 0
 
     for rnd in range(1, max_rounds + 1):
         if time.time() > hard_limit:
@@ -1461,28 +1629,40 @@ def do_watch_reward_60min():
         if watched is not None:
             STATS["watch_reward"] = "{}/{} 分钟".format(watched, target)
 
-        if button in ("已完成", "已领取"):
-            log("「看视频领奖励」已{}，任务完成".format(button))
-            STATS["watch_reward"] += "，" + button
+        if _watch_reward_is_done(state):
+            log("「看视频领奖励」按钮为「{}」，今日奖励已发放，任务完成".format(button))
+            _record_watch_reward(state, button)
+            if STATS["watch_segments"] == 0 and rnd == 1:
+                STATS["watch_already_done"] = True
+            STATS["watch_done"] = True
             return True
 
-        if button == "领取" or (watched is not None and watched >= target):
-            if button == "领取":
-                claim_watch_reward(state)
-                sleep_s(2.0)
-                again = read_watch_reward_state()
-                if again["watched"] is not None:
-                    STATS["watch_reward"] = "{}/{} 分钟".format(again["watched"], again["target"])
-                if again["button"] in ("已完成", "已领取") or again["button"] != "领取":
-                    log("「看视频领奖励」奖励已领取")
-                    STATS["watch_reward"] += "，已领取"
-                    return True
-                log("点击领取后仍显示「领取」，稍后重试")
-                continue
-            # 进度已满但按钮尚未变成领取，稍等刷新
-            log("进度已满但未出现「领取」按钮，等待刷新")
-            sleep_s(5.0)
-            scroll_task_page("down")
+        if button == "领取":
+            claim_watch_reward(state)
+            sleep_s(2.0)
+            again = read_watch_reward_state()
+            if again["watched"] is not None:
+                STATS["watch_reward"] = "{}/{} 分钟".format(again["watched"], again["target"])
+            if _watch_reward_is_done(again) or (again["button"] != "领取" and _watch_reward_full(again)):
+                log("「看视频领奖励」奖励已领取")
+                _record_watch_reward(again, again["button"] if _watch_reward_is_done(again) else "已领取")
+                STATS["watch_done"] = True
+                return True
+            log("点击领取后仍显示「领取」，稍后重试")
+            continue
+
+        if _watch_reward_full(state):
+            # 进度已满：奖励通常自动发放为「已发放」。短暂等待复核一次，仍满则直接判定完成，不死等多轮。
+            full_checks += 1
+            if full_checks >= 2 or button != "去观看":
+                log("「看视频领奖励」进度已满 {}/{} 且无「领取」按钮，判定今日奖励已发放".format(watched, target))
+                _record_watch_reward(state, "已发放")
+                if STATS["watch_segments"] == 0:
+                    STATS["watch_already_done"] = True
+                STATS["watch_done"] = True
+                return True
+            log("进度已满但按钮为 [{}]，短暂等待后复核".format(button or "未识别"))
+            sleep_s(3.0)
             continue
 
         if watched is None:
@@ -1508,6 +1688,7 @@ def do_watch_reward_60min():
         # 剩余分钟 + 2 分钟缓冲（覆盖缓冲、切集耗时）；至少播 1.5 分钟
         seconds = max(90, remaining * 60 + 120)
         seconds = min(seconds, max(60, hard_limit - time.time()))
+        STATS["watch_segments"] += 1
         watch_playback_for(seconds)
         leave_player_to_task_center()
 
@@ -1517,8 +1698,9 @@ def do_watch_reward_60min():
     if state["button"] == "领取":
         claim_watch_reward(state)
         state = read_watch_reward_state()
-    if state["button"] in ("已完成", "已领取"):
-        STATS["watch_reward"] += "，" + state["button"]
+    if _watch_reward_is_done(state) or (_watch_reward_full(state) and state["button"] != "领取"):
+        _record_watch_reward(state, state["button"] if _watch_reward_is_done(state) else "已发放")
+        STATS["watch_done"] = True
         return True
     log("「看视频领奖励」结束时仍未确认领取: {}".format(STATS["watch_reward"]))
     return False
@@ -1534,35 +1716,92 @@ def send_tg_notify(text):
         log("TG 通知已开启，但 TG_BOT_TOKEN / TG_CHAT_ID 为空，跳过发送")
         return False
     base = str(_cfg("TG_API_BASE", "https://api.telegram.org") or "https://api.telegram.org").rstrip("/")
-    try:
-        import urllib.request
-        import urllib.parse
-        url = "{}/bot{}/sendMessage".format(base, token)
-        data = urllib.parse.urlencode({"chat_id": chat_id, "text": text}).encode("utf-8")
-        req = urllib.request.Request(url, data=data, method="POST")
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            ok = 200 <= int(resp.getcode()) < 300
-        log("TG 通知发送{}".format("成功" if ok else "失败"))
-        return ok
-    except Exception as e:
-        # 异常信息里可能带 URL（含 token），只记录异常类型
-        log("TG 通知发送失败: {}".format(type(e).__name__))
+    import urllib.request
+    import urllib.parse
+    import urllib.error
+    url = "{}/bot{}/sendMessage".format(base, token)
+    data = urllib.parse.urlencode({"chat_id": chat_id, "text": text}).encode("utf-8")
+    last_err = ""
+    for attempt in range(1, 4):
+        try:
+            req = urllib.request.Request(url, data=data, method="POST")
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                ok = 200 <= int(resp.getcode()) < 300
+            log("TG 通知发送{}".format("成功" if ok else "失败"))
+            return ok
+        except urllib.error.HTTPError as e:
+            last_err = "HTTPError {}".format(e.code)
+        except Exception as e:
+            # 异常信息里可能带 URL（含 token），只记录异常类型
+            reason = getattr(e, "reason", None)
+            last_err = type(e).__name__ + ("/" + type(reason).__name__ if reason is not None else "")
+        if attempt < 3:
+            log("TG 通知第 {} 次发送失败（{}），稍后重试".format(attempt, last_err))
+            sleep_s(3.0)
+    log("TG 通知发送失败: {}".format(last_err))
+    return False
+
+
+def _all_enabled_tasks_already_done():
+    """本次没有看任何广告、没有补播，且所有已开启的目标任务在进入时当天就已完成"""
+    if STATS.get("ads_watched", 0) or STATS.get("watch_segments", 0):
         return False
+    checks = []
+    if cfg.ENABLE_CHECKIN:
+        checks.append(bool(STATS.get("checkin_already_done")))
+    if cfg.ENABLE_SVIP_VIDEOS:
+        checks.append(bool(STATS.get("svip_already_done")))
+    if cfg.ENABLE_COIN_ADS:
+        checks.append(bool(STATS.get("coin_already_done")))
+    if _cfg("ENABLE_WATCH_REWARD_60MIN", False):
+        checks.append(bool(STATS.get("watch_already_done")))
+    return bool(checks) and all(checks)
 
 
 def build_summary(elapsed_sec, coins):
     mins, secs = divmod(int(elapsed_sec), 60)
-    lines = [
-        "动漫共和国每日任务汇总 ({})".format(time.strftime("%Y-%m-%d %H:%M")),
-        "签到: {}".format("已完成" if STATS.get("checkin_done") else "未确认"),
-        "签到翻倍: {}".format("已完成" if STATS.get("checkin_double_done") else "未确认"),
-        "看视频领SVIP: {}/3".format(STATS.get("svip_watched", 0)),
-        "看广告领金币: {}/3".format(STATS.get("coin_ads_watched", 0)),
-        "看番60分钟: {}".format(STATS.get("watch_reward", "未开启")),
-        "当前金币: {}".format(coins if coins is not None else "未读取"),
-        "耗时: {}分{}秒".format(mins, secs),
-    ]
+    already = _all_enabled_tasks_already_done()
+    if already:
+        header = "今日目标任务均已完成，脚本已自动停止（无需重复执行）"
+    else:
+        header = "动漫共和国每日任务执行完成汇总"
+    lines = [header, "时间: {}".format(time.strftime("%Y-%m-%d %H:%M"))]
+
+    if cfg.ENABLE_CHECKIN:
+        if STATS.get("checkin_already_done"):
+            lines.append("签到: 已完成")
+            lines.append("签到翻倍: 已完成")
+        else:
+            lines.append("签到: {}".format("已完成" if STATS.get("checkin_done") else "未确认"))
+            lines.append("签到翻倍: {}".format("已完成" if STATS.get("checkin_double_done") else "未确认"))
+
+    if cfg.ENABLE_SVIP_VIDEOS:
+        n = int(STATS.get("svip_watched", 0))
+        if STATS.get("svip_already_done"):
+            svip = "已完成 (3/3)"
+        elif STATS.get("svip_done"):
+            svip = "本轮 +{} (今日已完成 3/3)".format(n)
+        else:
+            svip = "本轮 +{} (今日未确认完成)".format(n)
+        lines.append("看视频领SVIP: " + svip)
+
+    if cfg.ENABLE_COIN_ADS:
+        n = int(STATS.get("coin_ads_watched", 0))
+        if STATS.get("coin_already_done"):
+            coin = "已完成 (3/3)"
+        elif STATS.get("coin_done"):
+            coin = "本轮 +{} (今日已完成 3/3)".format(n)
+        else:
+            coin = "本轮 +{} (今日未确认完成)".format(n)
+        lines.append("看广告领金币: " + coin)
+
+    if _cfg("ENABLE_WATCH_REWARD_60MIN", False):
+        lines.append("看番60分钟: {}".format(STATS.get("watch_reward", "未确认")))
+
+    lines.append("当前金币: {}".format(coins if coins is not None else "未读取"))
+    lines.append("耗时: {}".format("{}分{}秒".format(mins, secs) if mins else "{}秒".format(secs)))
     return "\n".join(lines)
+
 
 def main():
     global SCREEN_W, SCREEN_H

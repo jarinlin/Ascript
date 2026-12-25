@@ -51,23 +51,41 @@ def sleep_s(sec):
 
 
 def get_screen_size():
-    """获取当前屏幕宽高（失败时回退 1220x2712）"""
+    """获取当前屏幕宽高（兼容 1220x2712 真机与 720x1280 模拟器）"""
     try:
         from ascript.android import screen
         if hasattr(screen, "width") and hasattr(screen, "height"):
             w, h = screen.width, screen.height
             if w and h:
                 return int(w), int(h)
+        if hasattr(screen, "bitmap"):
+            bmp = screen.bitmap()
+            if bmp is not None:
+                w = bmp.getWidth() if hasattr(bmp, "getWidth") else getattr(bmp, "width", 0)
+                h = bmp.getHeight() if hasattr(bmp, "getHeight") else getattr(bmp, "height", 0)
+                if w >= 360 and h >= 640:
+                    return int(w), int(h)
     except Exception:
         pass
     try:
-        n = Selector(1).find()
-        if n and hasattr(n, "rect") and n.rect:
-            r = n.rect
-            w = getattr(r, "right", 0)
-            h = getattr(r, "bottom", 0)
-            if w >= 400 and h >= 800:
-                return int(w), int(h)
+        from android.content.res import Resources
+        dm = Resources.getSystem().getDisplayMetrics()
+        if dm and dm.widthPixels >= 360 and dm.heightPixels >= 640:
+            return int(dm.widthPixels), int(dm.heightPixels)
+    except Exception:
+        pass
+    try:
+        for mode in (0, 1, 2):
+            nodes = Selector(mode).find_all(40)
+            if nodes:
+                max_w, max_h = 0, 0
+                for n in nodes:
+                    r = getattr(n, "rect", None)
+                    if r is not None:
+                        max_w = max(max_w, int(getattr(r, "right", 0)))
+                        max_h = max(max_h, int(getattr(r, "bottom", 0)))
+                if max_w >= 360 and max_h >= 640:
+                    return max_w, max_h
     except Exception:
         pass
     return 1220, 2712
@@ -234,8 +252,10 @@ def handle_miui_permission_dialog(allow=True):
 
 
 def is_on_task_center():
-    """判断是否在动漫共和国「任务中心」主页面"""
+    """判断是否在动漫共和国「任务中心」主页面（排除半透明奖励弹窗遮挡）"""
     if get_foreground_pkg() != cfg.APP_PKG:
+        return False
+    if find_node_text("恭喜获得金币") or find_node_text("视频加载中") or find_node_text("看视频再领"):
         return False
     if find_node_text("日常任务") or find_node_text("任务中心") or find_node_text("看视频 领SVIP"):
         return True
@@ -243,12 +263,19 @@ def is_on_task_center():
 
 
 def dismiss_home_or_checkin_popup():
-    """关闭首页/任务页可能弹出的非目标弹窗（如签到完成弹窗）"""
-    close_btn = find_node_desc("关闭")
-    if close_btn and (find_node_text("今日已签到") or find_node_text("每日签到领金币")):
-        click_node(close_btn, "关闭签到弹窗")
-        sleep_s(1.5)
-        return True
+    """关闭首页/任务页可能弹出的非目标弹窗（如签到完成/恭喜获得金币弹窗）"""
+    if find_node_text("今日已签到") or find_node_text("每日签到领金币") or find_node_text("恭喜获得金币"):
+        close_btn = find_node_desc("关闭") or find_node_text("^[xX×✕]$")
+        if close_btn:
+            click_node(close_btn, "关闭签到/奖励弹窗")
+            sleep_s(1.5)
+            return True
+        # 兜底：恭喜获得金币弹窗底部居中圆圈 X（约 0.50, 0.775）
+        if find_node_text("恭喜获得金币"):
+            log("未找到关闭控件，点击恭喜获得金币弹窗底部 X 兜底坐标")
+            action.click(rx(0.50), ry(0.775))
+            sleep_s(1.5)
+            return True
     return False
 
 
@@ -265,12 +292,17 @@ def ensure_task_center(max_retry=6):
         if is_on_task_center():
             return True
 
-        # 如果停留在签到弹窗上，先检查
+        # 如果停留在签到/恭喜获得金币弹窗上，先检查
         if find_node_text("每日签到领金币"):
             if find_node_text("今日已签到"):
                 dismiss_home_or_checkin_popup()
                 continue
             return True
+        if find_node_text("恭喜获得金币"):
+            if find_node_text("看视频再领") and not STATS["checkin_double_done"]:
+                return True
+            dismiss_home_or_checkin_popup()
+            continue
 
         # 首页或其他 Tab：点击底部「任务」Tab
         tab = find_node_text("^任务$")
@@ -302,7 +334,7 @@ def parse_required_seconds(items):
     """从广告文案（如「看10秒可直接拿奖励」「浏览15秒」「体验8秒」）解析需要停留的秒数"""
     for it in items:
         txt = str(it.get("text", ""))
-        m = re.search(r"(?:看|浏览|体验|停留|试玩)s*(d+)s*秒", txt)
+        m = re.search(r"(?:看|浏览|体验|停留|试玩)\s*(\d+)\s*秒", txt)
         if m:
             sec = int(m.group(1))
             if 3 <= sec <= 60:
@@ -330,6 +362,8 @@ def watch_reward_ad(tag="广告"):
     outside_start_ts = None
     last_outside_pkg = ""
     top_bar_max_y = ry(0.16)
+    ad_entered = False
+    reload_clicks = 0
 
     sleep_s(3.5)  # 等待广告加载
 
@@ -347,6 +381,7 @@ def watch_reward_ad(tag="广告"):
 
         # 2. 如果已跳出到第三方 App（美团、大众点评、淘宝、抖音、浏览器等，含多级跳转）
         if pkg and pkg != cfg.APP_PKG and pkg != cfg.ASCRIPT_PKG:
+            ad_entered = True
             if outside_start_ts is None:
                 outside_start_ts = time.time()
                 last_outside_pkg = pkg
@@ -374,10 +409,38 @@ def watch_reward_ad(tag="广告"):
             outside_start_ts = None
 
         # 3. 检查是否已经回到动漫共和国任务中心（或签到弹窗）
+        elapsed_now = time.time() - start_ts
         if is_on_task_center() or find_node_text("每日签到领金币"):
-            log("{} 已结束并回到主界面（耗时 {:.1f}s）".format(tag, time.time() - start_ts))
-            STATS["ads_watched"] += 1
-            return True
+            if ad_entered:
+                log("{} 已结束并回到主界面（耗时 {:.1f}s）".format(tag, elapsed_now))
+                STATS["ads_watched"] += 1
+                return True
+            if elapsed_now > 12:
+                log("{} 等待 {:.1f}s 仍停留在任务中心，广告可能未成功拉起".format(tag, elapsed_now))
+                return False
+            sleep_s(1.5)
+            continue
+
+        # 3b. 若仍停留在「恭喜获得金币」弹窗（视频加载中 / 加载失败恢复按钮）
+        if find_node_text("视频加载中") or find_node_text("广告加载中"):
+            log("{} 正在加载视频，继续等待...".format(tag))
+            sleep_s(2.0)
+            continue
+        if find_node_text("恭喜获得金币"):
+            btn_retry = find_node_text("看视频再领")
+            if btn_retry and not ad_entered and reload_clicks < 2:
+                reload_clicks += 1
+                log("{} 广告加载未触发，重试点击「看视频再领」(第{}次)".format(tag, reload_clicks))
+                click_node(btn_retry, "重试-看视频再领")
+                sleep_s(3.5)
+                continue
+            elif btn_retry and not ad_entered and reload_clicks >= 2:
+                log("{} 多次重试仍无法加载广告（可能被代理/广告拦截规则拦截），跳过本条".format(tag))
+                return False
+            elif ad_entered:
+                log("{} 已回到恭喜获得金币弹窗（耗时 {:.1f}s）".format(tag, elapsed_now))
+                STATS["ads_watched"] += 1
+                return True
 
         # 4. 在广告页内：使用 OCR 识别全部文字（解决视频播放中 uiautomator 无法 idle 的问题）
         items = ocr_all()
@@ -385,11 +448,27 @@ def watch_reward_ad(tag="广告"):
         if all_txt:
             log("广告页 OCR: {}".format(all_txt[:140]))
 
-        # 4.0 OCR 二次确认：若画面已是任务中心，直接结束广告态（避免控件树刷新延迟导致多余点击）
-        if ocr_match(items, r"日常任务|任务中心|看视频.*领SVIP"):
-            log("{} 已通过 OCR 确认回到任务中心（耗时 {:.1f}s）".format(tag, time.time() - start_ts))
-            STATS["ads_watched"] += 1
-            return True
+        # 4.0 若 OCR 看到「视频加载中」或半透明「恭喜获得金币」弹窗，不可误判为已回到任务中心
+        if ocr_match(items, r"视频加载|广告加载|正在加载"):
+            log("{} OCR 检测到视频加载中，继续等待...".format(tag))
+            sleep_s(2.0)
+            continue
+
+        # 4.0b OCR 二次确认：仅当确实进入过广告且当前无半透明奖励弹窗时，才认作已回到任务中心
+        has_popup_ocr = bool(ocr_match(items, r"恭喜获得金币|看视频再领"))
+        if not has_popup_ocr and ocr_match(items, r"日常任务|任务中心|看视频.*领SVIP"):
+            if ad_entered:
+                log("{} 已通过 OCR 确认回到任务中心（耗时 {:.1f}s）".format(tag, time.time() - start_ts))
+                STATS["ads_watched"] += 1
+                return True
+            if time.time() - start_ts > 12:
+                log("{} OCR 长时间停留在任务中心，判定广告未拉起".format(tag))
+                return False
+            sleep_s(1.5)
+            continue
+
+        if not has_popup_ocr:
+            ad_entered = True
 
         # 4a. 检测是否已获得奖励
         if ocr_match(items, r"已完成任务|恭喜获得奖励|已获得奖励|已成功领取|奖励已发放|奖励已领取|任务完成"):
@@ -541,12 +620,16 @@ def do_daily_checkin():
             click_node(today_node, "签到卡片-今天")
             sleep_s(2.5)
 
-    # 在签到弹窗内：先点「立即签到」
-    btn_now = find_node_text("立即签到")
-    if btn_now:
-        click_node(btn_now, "弹窗-立即签到")
+    # 若当前已经打开「恭喜获得金币 / 看视频再领」弹窗，直接继续翻倍广告
+    if find_node_text("恭喜获得金币") and find_node_text("看视频再领"):
         STATS["checkin_done"] = True
-        sleep_s(3.0)
+    else:
+        # 在签到弹窗内：先点「立即签到」
+        btn_now = find_node_text("立即签到")
+        if btn_now:
+            click_node(btn_now, "弹窗-立即签到")
+            STATS["checkin_done"] = True
+            sleep_s(3.0)
 
     # 签到后检测「看视频再领 XX 金币」
     btn_video_again = find_node_text("看视频再领")
@@ -583,7 +666,7 @@ def do_svip_videos():
             if not find_node_text("领SVIP"):
                 scroll_task_page("down")
 
-        if find_node_text(r"今日已看s*3/3"):
+        if find_node_text(r"今日已看\s*3/3"):
             log("「看视频 领SVIP 尊享」已达成 3/3，全部完成！")
             return
 
@@ -629,7 +712,7 @@ def find_row_button_by_title(title_text, btn_text="去观看"):
             continue
         dy = abs(b_pos[1] - ty)
         # 实测标题 Y 与同行业务按钮 Y 差约 30px，限制在 90px 以内确保绝不跨行
-        if dy < 90 and b_pos[0] > rx(0.65) and dy < best_dy:
+        if dy < max(55, ry(0.055)) and b_pos[0] > rx(0.65) and dy < best_dy:
             best = b
             best_dy = dy
     return best
@@ -668,9 +751,9 @@ def do_coin_ads():
         title_node = find_node_text("看广告领金币")
         t_pos = node_center(title_node) if title_node else None
         if t_pos:
-            for p_node in find_all_nodes_text(r"(3/3)"):
+            for p_node in find_all_nodes_text(r"\(3/3\)"):
                 p_pos = node_center(p_node)
-                if p_pos and abs(p_pos[1] - t_pos[1]) < 100:
+                if p_pos and abs(p_pos[1] - t_pos[1]) < max(65, ry(0.06)):
                     log("「看广告领金币」已达成 (3/3)，完成！")
                     return
 

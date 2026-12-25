@@ -458,9 +458,218 @@ def dismiss_home_or_checkin_popup():
     return False
 
 
+# ============== 通用弹窗拦截（非目标弹窗） ==============
+
+# 激励视频广告场景特征：出现这些时绝不做通用弹窗关闭，交给 watch_reward_ad 处理
+_AD_SCENE_TEXT_RE = re.compile(
+    r"[提堤]前领[奖獎]|继续领[奖獎]|观看\s*\d+\s*秒|奖励将于\s*\d+|点击跳转拿奖励|点击下载拿奖励|残忍离开|"
+    r"\d+\s*秒后可|后可领取奖励|广告加载中|视频加载中|跳过广告|\d+\s*秒后可跳过"
+)
+_AD_SCENE_IDS = (
+    PRIVILEGE_CANCEL_IDS + COUNTDOWN_IDS + RETENTION_CONTINUE_IDS + RETENTION_EXIT_IDS + SUB_DIALOG_DISMISS_IDS
+    + (
+        "ksad_end_close_btn", "ksad_close_btn", "ksad_reward_order_end_btn_close",
+        "beizi_reward_video_ad_end_car_close_tv", "beizi_reward_video_ad_get_rewards_close_tv",
+        "ms_reward_close_button", "ms_reward_close_button_parent", "ms_reward_skip_button",
+        "ksad_skip_view_skip", "bsyad_plg_tv_skip", "ms_skipView", "sig_ad_close",
+    )
+)
+
+# 任何情况下都不允许被通用弹窗逻辑点击的目标按钮
+_POPUP_FORBIDDEN_CLICK_RE = re.compile(
+    r"立即签到|看视频再领|^领取$|去观看|^翻倍$|^签到$|重试|继续播放|下一集|继续观看|留下看看|"
+    r"开启青少年|进入青少年|去评分|去评价|去设置|立即升级|立即更新|立即开通|开通会员|立即参与|立即查看|去看看|"
+    r"^同意|始终允许|总是允许|^任务$|^首页$|^我的$|^选集$|评论|弹幕|全屏|返回|^跳过"
+)
+
+_POPUP_UPDATE_CTX_RE = re.compile(r"发现新版本|版本更新|软件更新|有新版本|立即升级|立即更新|更新提示|版本升级")
+_POPUP_UPDATE_BTN_RE = re.compile(r"^(暂不更新|暂不升级|稍后更新|稍后再说|以后再说|下次再说|忽略此版本|忽略|取消|关闭)$")
+
+_POPUP_NOTICE_CTX_RE = re.compile(r"青少年模式|官方公告|系统公告|温馨提示|重要通知|公告|好评|评分|评价|隐私政策|用户协议|不再提示|通知权限|开启通知")
+_POPUP_NOTICE_BTN_RE = re.compile(r"^(我知道了|知道了|知道啦|暂不开启|暂不|以后再说|稍后再说|残忍拒绝|取消|关闭|好的|下次再说|不同意|暂不开启通知)$")
+
+_POPUP_PROMO_CTX_RE = re.compile(r"立即开通|开通会员|限时特惠|立即参与|立即查看|去看看|限时优惠|新人专享|会员专享|立即抢购|立即领取")
+
+_POPUP_CLOSE_ICON_TEXT_RE = re.compile(r"^[xX×✕✖]$")
+_POPUP_CLOSE_DESC_RE = re.compile(r"^(关闭|关闭弹窗|close|dismiss|cancel)$", re.I)
+_POPUP_CLOSE_ID_RE = re.compile(r"(^|_)(close|dismiss|cancel|iv_close|btn_close)(_|$)|close", re.I)
+
+
+def _node_text(node):
+    return str(getattr(node, "text", "") or "").strip()
+
+
+def _node_short_id(node):
+    nid = str(getattr(node, "id", None) or getattr(node, "viewIdResourceName", None) or "")
+    return nid.split(":id/")[-1] if ":id/" in nid else nid
+
+
+def _is_reward_ad_scene(nodes=None):
+    """是否处于激励视频广告（含开屏/广告 SDK 页面）场景，此时不做通用弹窗关闭"""
+    pkg = get_foreground_pkg()
+    if pkg and pkg not in (cfg.APP_PKG, cfg.ASCRIPT_PKG, cfg.MIUI_SEC_PKG, "com.miui.home"):
+        # 第三方 App / 广告 SDK 独立页面：不在这里乱点
+        if not re.search(r"permission|packageinstaller|systemui|^android$", pkg):
+            return True
+    if nodes is None:
+        nodes = _all_nodes()
+    ad_ids = set()
+    for sid in _AD_SCENE_IDS:
+        ad_ids.add(sid.split(":id/")[-1])
+    for n in nodes:
+        sid = _node_short_id(n)
+        if sid and sid in ad_ids:
+            return True
+        for txt in (_node_text(n), _node_desc(n)):
+            if txt and _AD_SCENE_TEXT_RE.search(txt):
+                return True
+    return False
+
+
+def _popup_click_allowed(node, in_player, icon=False):
+    """防误点：排除目标按钮、底部 Tab、左上角返回、播放器控制区"""
+    label = _node_text(node) or _node_desc(node)
+    if label and _POPUP_FORBIDDEN_CLICK_RE.search(label):
+        return False
+    p = node_center(node)
+    if not p:
+        return False
+    x, y = p
+    if y > ry(0.90):
+        return False  # 底部导航区
+    if x < rx(0.14) and y < ry(0.12):
+        return False  # 左上角返回
+    if icon:
+        b = _node_bounds(node)
+        if b and ((b[2] - b[0]) > rx(0.25) or (b[3] - b[1]) > ry(0.15)):
+            return False  # 关闭图标应当是小控件
+        if in_player and y < ry(0.38):
+            return False  # 播放器区域的返回/全屏/弹幕等控件
+    return True
+
+
+def _find_popup_close_control(nodes, in_player, text_btn_re=None):
+    """在弹窗语境下寻找安全的关闭控件：优先文字按钮，其次关闭图标/desc=关闭/close 类 ID"""
+    if text_btn_re is not None:
+        for n in nodes:
+            t = _node_text(n)
+            if t and text_btn_re.match(t) and _popup_click_allowed(n, in_player):
+                return n, t
+    for n in nodes:
+        t = _node_text(n)
+        d = _node_desc(n)
+        sid = _node_short_id(n)
+        is_icon = False
+        label = ""
+        if t and _POPUP_CLOSE_ICON_TEXT_RE.match(t):
+            is_icon, label = True, t
+        elif d and _POPUP_CLOSE_DESC_RE.match(d) and not t:
+            is_icon, label = True, "desc:" + d
+        elif sid and _POPUP_CLOSE_ID_RE.search(sid) and (not t or _POPUP_CLOSE_ICON_TEXT_RE.match(t) or t in ("关闭", "取消")):
+            is_icon, label = True, "id:" + sid
+        elif t in ("关闭", "取消") and text_btn_re is None:
+            label = t
+        if label and _popup_click_allowed(n, in_player, icon=is_icon):
+            return n, label
+    return None, ""
+
+
+def _handle_system_dialogs(nodes):
+    """通用 Android 系统弹窗：无响应(ANR) 点「等待」；权限/启动应用弹窗点「拒绝/不允许」"""
+    texts = [_node_text(n) for n in nodes]
+    joined = "\n".join(t for t in texts if t)
+    if re.search(r"无响应|没有响应|isn't responding|is not responding", joined):
+        for n in nodes:
+            if _node_text(n) in ("等待", "Wait"):
+                click_node(n, "系统弹窗-无响应-等待")
+                sleep_s(2.0)
+                return True
+    if handle_miui_permission_dialog(allow=False):
+        return True
+    if re.search(r"是否允许|允许.*?(访问|发送|使用)|需要.*?权限|权限申请|请求.*?权限", joined):
+        for want in ("拒绝", "不允许", "禁止", "禁止后不再询问", "仅在使用中允许", "仅在使用该应用时允许", "仅限这一次"):
+            for n in nodes:
+                if _node_text(n) == want:
+                    click_node(n, "系统权限弹窗-" + want)
+                    sleep_s(1.5)
+                    return True
+    return False
+
+
+def dismiss_common_popups(in_player=False):
+    """
+    安全关闭非目标弹窗（版本更新、青少年模式、公告/通知、隐私/评分引导、签到奖励残留弹窗、
+    活动/会员推广插屏、系统无响应/权限弹窗）。
+    防误点：
+      - 激励视频广告场景直接跳过；
+      - 目标按钮（立即签到/看视频再领/领取/去观看/翻倍/重试/继续播放/下一集 等）永不点击；
+      - 「取消/关闭/X」只在检测到弹窗语境时点击；关闭图标排除底部导航、左上角返回，
+        播放页（in_player=True）时还排除播放器区域（顶部 38%）的控件；
+      - 「恭喜获得金币」且仍需点「看视频再领」翻倍、或出现「立即签到」时不关闭。
+    返回是否关闭了弹窗。
+    """
+    try:
+        nodes = _all_nodes()
+        if not nodes:
+            return False
+
+        if _handle_system_dialogs(nodes):
+            return True
+
+        if get_foreground_pkg() not in (cfg.APP_PKG, cfg.ASCRIPT_PKG):
+            return False
+
+        if _is_reward_ad_scene(nodes):
+            return False
+
+        texts = [_node_text(n) for n in nodes if _node_text(n)]
+        joined = "\n".join(texts)
+
+        # 目标弹窗：签到 / 翻倍广告入口，保留给任务流程处理
+        if "立即签到" in joined:
+            return False
+        if "恭喜获得金币" in joined and "看视频再领" in joined and not STATS.get("checkin_double_done"):
+            return False
+
+        # 签到/奖励残留弹窗（复用原逻辑）
+        if "每日签到领金币" in joined and "今日已签到" not in joined:
+            return False  # 签到弹窗尚未签到，保留给签到流程
+        if ("今日已签到" in joined or "每日签到领金币" in joined or "恭喜获得金币" in joined):
+            if dismiss_home_or_checkin_popup():
+                log("通用弹窗拦截：已关闭签到/奖励残留弹窗")
+                return True
+
+        target, label, kind = None, "", ""
+        if _POPUP_UPDATE_CTX_RE.search(joined):
+            target, label = _find_popup_close_control(nodes, in_player, _POPUP_UPDATE_BTN_RE)
+            kind = "版本更新"
+        if target is None and _POPUP_NOTICE_CTX_RE.search(joined):
+            target, label = _find_popup_close_control(nodes, in_player, _POPUP_NOTICE_BTN_RE)
+            kind = "公告/青少年/隐私/评分"
+        if target is None and _POPUP_PROMO_CTX_RE.search(joined):
+            # 推广弹窗：只点关闭图标/关闭，不点推广按钮本身
+            target, label = _find_popup_close_control(nodes, in_player, None)
+            kind = "活动/会员推广"
+        if target is None:
+            # 通用插屏：仅当存在 Dialog 类窗口且有明确关闭控件时才关闭
+            has_dialog = any("dialog" in str(getattr(n, "className", "") or "").lower() for n in nodes)
+            if has_dialog:
+                target, label = _find_popup_close_control(nodes, in_player, None)
+                kind = "通用插屏"
+
+        if target is not None:
+            click_node(target, "通用弹窗拦截-{}-{}".format(kind, label))
+            sleep_s(1.5)
+            return True
+    except Exception as e:
+        log("通用弹窗拦截异常（忽略）: {}".format(e))
+    return False
+
+
 def ensure_task_center(max_retry=6):
     """确保打开动漫共和国并切到「任务」Tab"""
     for i in range(max_retry):
+        dismiss_common_popups(in_player=False)
         pkg = get_foreground_pkg()
         if pkg != cfg.APP_PKG:
             if pkg == cfg.MIUI_SEC_PKG:
@@ -944,6 +1153,7 @@ def do_daily_checkin():
     if not cfg.ENABLE_CHECKIN:
         return
     log("=== [1/3] 检查每日签到与签到翻倍 ===")
+    dismiss_common_popups(in_player=False)
     if not ensure_task_center():
         log("未能进入任务中心，跳过签到")
         return
@@ -1016,6 +1226,7 @@ def do_svip_videos():
     if not cfg.ENABLE_SVIP_VIDEOS:
         return
     log("=== [2/3] 检查「看视频 领SVIP 尊享」===")
+    dismiss_common_popups(in_player=False)
     if not ensure_task_center():
         return
 
@@ -1026,7 +1237,7 @@ def do_svip_videos():
 
         if not ensure_task_center():
             return
-        dismiss_home_or_checkin_popup()
+        dismiss_common_popups(in_player=False)
 
         if not find_node_text("领SVIP"):
             scroll_task_page("up")
@@ -1144,6 +1355,7 @@ def do_coin_ads():
     if not cfg.ENABLE_COIN_ADS:
         return
     log("=== [3/3] 检查「看广告领金币」===")
+    dismiss_common_popups(in_player=False)
     if not ensure_task_center():
         return
 
@@ -1154,7 +1366,7 @@ def do_coin_ads():
 
         if not ensure_task_center():
             return
-        dismiss_home_or_checkin_popup()
+        dismiss_common_popups(in_player=False)
 
         if not find_node_text("看广告领金币"):
             scroll_task_page("down")
@@ -1412,6 +1624,7 @@ def is_on_player_page():
 
 
 def goto_home_tab():
+    dismiss_common_popups(in_player=False)
     tab = find_node_text("^首页$")
     p = node_center(tab) if tab else None
     if p and p[1] > ry(0.88):
@@ -1430,6 +1643,8 @@ def open_hot_rank_first():
             continue
         if is_on_player_page():
             return True
+        if dismiss_common_popups(in_player=False):
+            continue
         header = find_node_text("^热播榜$")
         hp = node_center(header) if header else None
         if not hp:
@@ -1559,6 +1774,11 @@ def watch_playback_for(seconds):
     last_report = 0
     log("开始挂机观看，计划 {:.1f} 分钟".format(seconds / 60.0))
     while time.time() < end_ts:
+        if dismiss_common_popups(in_player=True):
+            # 关掉遮挡弹窗后立刻复查并确保恢复播放
+            if is_on_player_page():
+                paused_rounds = ensure_playback(paused_rounds)
+            continue
         pkg = get_foreground_pkg()
         if pkg == cfg.MIUI_SEC_PKG:
             handle_miui_permission_dialog(allow=False)
@@ -1576,6 +1796,9 @@ def watch_playback_for(seconds):
                 sleep_s(3.0)
             continue
         off_player_rounds = 0
+        if dismiss_common_popups(in_player=True):
+            paused_rounds = ensure_playback(paused_rounds)
+            continue
         paused_rounds = ensure_playback(paused_rounds)
 
         if time.time() - last_report >= 300:

@@ -437,6 +437,8 @@ def is_on_task_center():
         return False
     if find_node_text("恭喜获得金币") or find_node_text("视频加载中") or find_node_text("看视频再领"):
         return False
+    if is_interstitial_showing():
+        return False  # 插屏广告覆盖在任务中心上，不能当作已在任务中心
     if find_node_text("日常任务") or find_node_text("任务中心") or find_node_text("看视频 领SVIP"):
         return True
     return False
@@ -596,6 +598,181 @@ def _handle_system_dialogs(nodes):
     return False
 
 
+# ============== 插屏广告（Tobid/WindMill 等，非激励视频）拦截 ==============
+# 实测 2026-12-26：点击签到翻倍「看视频 +120」->「看视频再领」后，弹出的不是激励视频，
+# 而是 Tobid 插屏（Activity: com.windmill.sdk.host.stub.StubActivityStandard_TL_Portrait）：
+#   com.windmill.sdk.core:id/tobid_interstitial_click_group   卡片容器
+#   com.windmill.sdk.core:id/tobid_interstitial_skip_ll       右上角可点击「关闭」容器 [532,275][612,323] (720x1280)
+#   com.windmill.sdk.core:id/tobid_interstitial_skip_text     文字「关闭」
+#   com.windmill.sdk.core:id/tobid_interstitial_cta_bt        「查看详情」（绝不点击）
+# 插屏半透明覆盖在任务中心上，OCR 仍能读到底层「看视频 领SVIP」「任务」，旧逻辑误判为广告未拉起。
+_INTERSTITIAL_MARK_ID_RE = re.compile(r"(^|_)(tobid_interstitial|interstitial)(_|$)", re.I)
+_INTERSTITIAL_CLOSE_IDS = (
+    "tobid_interstitial_skip_ll",
+    "tobid_interstitial_skip_text",
+    "tobid_interstitial_skip_shade",
+    "tobid_interstitial_close",
+    "tobid_interstitial_close_iv",
+    "beizi_interstitial_ad_close_iv",
+    "ms_interstitial_v2_close",
+    "ksad_interstitial_close_outer",
+)
+_INTERSTITIAL_CLOSE_TEXT_RE = re.compile(r"^(关闭|跳过|关闭广告|[xX×✕✖])$")
+_INTERSTITIAL_COUNTDOWN_RE = re.compile(r"\d")
+
+
+def _interstitial_nodes():
+    """返回当前插屏广告的控件列表；没有插屏时返回空列表"""
+    nodes = _all_nodes()
+    marked = []
+    for n in nodes:
+        sid = _node_short_id(n)
+        if sid and ("tobid_interstitial" in sid or sid in _INTERSTITIAL_CLOSE_IDS):
+            marked.append(n)
+    return nodes, marked
+
+
+def is_interstitial_showing():
+    try:
+        return bool(_interstitial_nodes()[1])
+    except Exception:
+        return False
+
+
+
+def _close_ad_landing_page():
+    """关闭误入的广告落地页（如倍孜 BZDpActivity 的 dp_close_iv 左上角返回），返回是否处理"""
+    try:
+        n, sid = find_first_node_by_ids(("dp_close_iv",))
+        if n is None:
+            return False
+        try:
+            n.click()
+            log("关闭广告落地页-无障碍点击 " + sid)
+        except Exception:
+            click_node(n, "关闭广告落地页-" + sid)
+        sleep_s(2.0)
+        return True
+    except Exception as e:
+        log("关闭广告落地页异常（忽略）: {}".format(e))
+        return False
+
+
+def _handle_interstitial_retention():
+    """插屏返回键挽留弹窗：奖励未到账时点「继续观看」；仅在确认要离开时由调用方决定"""
+    if find_node_text("奖励还没到账") or find_node_text("确定要离开吗"):
+        cont = find_node_text("^继续观看$")
+        if cont is not None:
+            try:
+                cont.click()
+            except Exception:
+                click_node(cont, "插屏挽留-继续观看")
+            log("插屏挽留弹窗：奖励未到账，点击「继续观看」")
+            sleep_s(1.5)
+            return True
+    return False
+
+
+def dismiss_blocking_interstitial(max_wait=8.0):
+    """
+    关闭挡路的插屏广告（Tobid/WindMill 插屏等，非激励视频）。
+    只点击插屏自身的关闭控件（skip_ll / skip_text / 关闭类 ID，或插屏卡片右上区域的「关闭/跳过/×」），
+    绝不点击「查看详情」等 CTA，也不点击带倒计时数字的按钮；关闭控件尚未出现时最多等待 max_wait 秒。
+    返回是否关闭了插屏。
+    """
+    try:
+        nodes, marked = _interstitial_nodes()
+        if not marked:
+            return False
+        deadline = time.time() + max_wait
+        while True:
+            target, label = None, ""
+            by_id = {}
+            for n in nodes:
+                sid = _node_short_id(n)
+                if sid and sid not in by_id and node_center(n):
+                    by_id[sid] = n
+            for sid in _INTERSTITIAL_CLOSE_IDS:
+                n = by_id.get(sid)
+                if n is None:
+                    continue
+                if sid == "tobid_interstitial_skip_shade":
+                    continue  # 透明诱导点击遮罩，只用于识别插屏，绝不作为点击目标
+                txt = _node_text(n)
+                if txt and _INTERSTITIAL_COUNTDOWN_RE.search(txt) and not _INTERSTITIAL_CLOSE_TEXT_RE.match(txt):
+                    continue  # 关闭按钮仍在倒计时
+                target, label = n, "id:" + sid
+                break
+            if target is None:
+                # 兜底：插屏卡片范围内右上区域的「关闭 / 跳过 / ×」文字或描述
+                card = None
+                for n in marked:
+                    b = _node_bounds(n)
+                    if b and (card is None or (b[2] - b[0]) * (b[3] - b[1]) > (card[2] - card[0]) * (card[3] - card[1])):
+                        card = b
+                for n in nodes:
+                    t = _node_text(n) or _node_desc(n)
+                    if not t or not _INTERSTITIAL_CLOSE_TEXT_RE.match(t.strip()):
+                        continue
+                    pos = node_center(n)
+                    if not pos:
+                        continue
+                    if card:
+                        cw = card[2] - card[0]
+                        ch = card[3] - card[1]
+                        if not (pos[0] >= card[0] + cw * 0.55 and card[1] - ry(0.06) <= pos[1] <= card[1] + ch * 0.35):
+                            continue
+                    elif not (pos[0] > rx(0.55) and ry(0.05) < pos[1] < ry(0.45)):
+                        continue
+                    target, label = n, "text:" + t.strip()
+                    break
+            if target is not None:
+                # 必须用控件自身的无障碍点击：实测坐标点击「关闭」会被当成广告点击，
+                # 打开 BZDpActivity 落地页（日志 closeTap=false），插屏仍在；
+                # node.click() 才会真正关闭插屏并结算奖励。
+                clicked = False
+                try:
+                    target.click()
+                    clicked = True
+                    log("无障碍点击控件 关闭插屏广告-{}: {}".format(label, node_center(target)))
+                except Exception as e:
+                    log("插屏关闭控件 node.click 失败: {}".format(type(e).__name__))
+                if not clicked:
+                    # Tobid 插屏的「关闭」上方盖着透明诱导遮罩 skip_shade，坐标点击会被当成广告点击
+                    # 误跳 BZDpActivity 落地页；Tobid 插屏只允许无障碍 node.click()，失败则等下一轮重试或走返回键兜底。
+                    is_tobid = "tobid_interstitial" in label or any(
+                        "tobid_interstitial" in (_node_short_id(x) or "") for x in marked)
+                    if is_tobid:
+                        log("Tobid 插屏关闭仅使用无障碍点击，不回退坐标点击: {}".format(label))
+                    else:
+                        click_node(target, "关闭插屏广告-" + label)
+                sleep_s(1.8)
+                if not is_interstitial_showing():
+                    log("插屏广告已关闭")
+                    return True
+                log("点击插屏关闭后插屏仍在，继续尝试")
+            if time.time() >= deadline:
+                break
+            sleep_s(1.0)
+            nodes, marked = _interstitial_nodes()
+            if not marked:
+                log("插屏广告已自行消失")
+                return True
+        # 兜底：关闭控件一直没出现时按一次返回键（仅在确认仍是 Tobid 插屏时）
+        if is_interstitial_showing():
+            log("插屏广告关闭控件不可用，按返回键尝试关闭插屏")
+            press_back()
+            sleep_s(1.8)
+            if not is_interstitial_showing():
+                log("插屏广告已通过返回键关闭")
+                return True
+        log("检测到插屏广告，但未能关闭")
+        return False
+    except Exception as e:
+        log("插屏广告处理异常（忽略）: {}".format(e))
+        return False
+
+
 def dismiss_common_popups(in_player=False):
     """
     安全关闭非目标弹窗（版本更新、青少年模式、公告/通知、隐私/评分引导、签到奖励残留弹窗、
@@ -614,6 +791,15 @@ def dismiss_common_popups(in_player=False):
             return False
 
         if _handle_system_dialogs(nodes):
+            return True
+
+        if _close_ad_landing_page():
+            return True
+        if _handle_interstitial_retention():
+            return True
+
+        # Tobid/WindMill 等插屏广告（右上角「关闭」，非激励视频）：按插屏自身控件识别并关闭
+        if dismiss_blocking_interstitial():
             return True
 
         if get_foreground_pkg() not in (cfg.APP_PKG, cfg.ASCRIPT_PKG):
@@ -784,6 +970,8 @@ def watch_reward_ad(tag="广告"):
     top_bar_max_y = ry(0.16)
     ad_entered = False
     reload_clicks = 0
+    interstitial_closes = 0
+    interstitial_without_reward = False
 
     # 倒计时停滞监控状态
     last_cd_val = None
@@ -793,6 +981,22 @@ def watch_reward_ad(tag="广告"):
     sleep_s(3.5)
 
     while time.time() - start_ts < cfg.AD_MAX_TIMEOUT_SEC:
+        # 0. 拉起的若是插屏广告（Tobid 等，非激励视频），关闭它；若关闭后回到任务中心且没看过激励视频，
+        #    视为本次激励广告未成功播放，返回 False 交给任务流程重新点击入口
+        if _close_ad_landing_page():
+            sleep_s(1.0)
+            continue
+
+        if interstitial_closes < 3 and is_interstitial_showing():
+            interstitial_closes += 1
+            log("{} 检测到弹出的是插屏广告（非激励视频），尝试关闭 (第{}次)".format(tag, interstitial_closes))
+            played_reward = reward_earned or last_cd_val is not None or (ad_entered and time.time() - start_ts > 20)
+            if dismiss_blocking_interstitial():
+                if not played_reward:
+                    interstitial_without_reward = True
+            sleep_s(1.0)
+            continue
+
         pkg = get_foreground_pkg()
 
         # 1. 处理 MIUI「启动应用」权限拦截弹窗
@@ -836,6 +1040,9 @@ def watch_reward_ad(tag="广告"):
         # 3. 检查是否已经回到动漫共和国任务中心（或签到弹窗）
         elapsed_now = time.time() - start_ts
         if is_on_task_center() or find_node_text("每日签到领金币"):
+            if interstitial_without_reward and not reward_earned and last_cd_val is None:
+                log("{} 关闭插屏广告后回到任务中心，激励视频未实际播放，返回重试".format(tag))
+                return False
             if ad_entered:
                 log("{} 已结束并回到主界面（耗时 {:.1f}s）".format(tag, elapsed_now))
                 STATS["ads_watched"] += 1
@@ -900,6 +1107,9 @@ def watch_reward_ad(tag="广告"):
         # 4.0b OCR 二次确认：仅当确实进入过广告且当前无半透明奖励弹窗时，才认作已回到任务中心
         has_popup_ocr = bool(ocr_match(items, r"恭喜获得金币|看视频再领"))
         if not has_popup_ocr and ocr_match(items, r"日常任务|任务中心|看视频.*领SVIP"):
+            if interstitial_without_reward and not reward_earned and last_cd_val is None:
+                log("{} 关闭插屏广告后 OCR 确认回到任务中心，激励视频未实际播放，返回重试".format(tag))
+                return False
             if ad_entered:
                 log("{} 已通过 OCR 确认回到任务中心（耗时 {:.1f}s）".format(tag, time.time() - start_ts))
                 STATS["ads_watched"] += 1
@@ -1120,25 +1330,434 @@ def scroll_task_page(direction="down"):
     sleep_s(1.5)
 
 
-def _calendar_shows_today_signed():
-    """任务中心顶部签到日历：出现「已连签 N 天」且「第N天」下方标记为「已签」，说明今天已签到"""
-    streak = None
-    for n in find_all_nodes_text("已连签"):
-        mm = re.search(r"已连签\s*(\d+)\s*天", str(getattr(n, "text", "") or ""))
-        if mm:
-            streak = int(mm.group(1))
+# ============== 启动防缓存：切换底部导航栏刷新任务中心 ==============
+
+_BOTTOM_TAB_RATIO = {"首页": 0.125, "新片": 0.375, "任务": 0.625, "我的": 0.875}
+
+
+def _find_bottom_tab(label):
+    """查找底部导航栏上的 Tab 文本控件（必须位于屏幕底部区域，避免误匹配页面内容）"""
+    for n in find_all_nodes_text("^{}$".format(label)):
+        p = node_center(n)
+        if p and p[1] > ry(0.88):
+            return n
+    return None
+
+
+def click_bottom_tab(label):
+    """点击底部导航栏 Tab：优先按文本控件定位，找不到时按屏幕比例兜底（4 个 Tab 等分）"""
+    node = _find_bottom_tab(label)
+    p = node_center(node) if node else None
+    if p:
+        x, y = p[0], p[1] - max(15, ry(0.011))
+        how = "控件"
+    else:
+        x, y = rx(_BOTTOM_TAB_RATIO.get(label, 0.625)), ry(0.966)
+        how = "比例兜底"
+    action.click(x, y)
+    log("点击底部「{}」Tab（{}）: ({}, {})".format(label, how, x, y))
+    sleep_s(2.5)
+    return True
+
+
+def _task_center_state_snapshot():
+    """抓取任务中心当前可见的关键状态文本，用于对比刷新前后是否变化"""
+    keys = []
+    pats = (r"已连签.*", r"今日已签到.*", r"^今天$", r"^第\d+天$", r"今日已看\s*\d+\s*/\s*\d+",
+            r"^签到$", r"^翻倍$", r"^看视频\s*\+\d+.*", r"^已签到$", r"^\s*\(\d+/\d+\)\s*$",
+            r"今日已观看.*", r"^\d{3,7}$")
+    for n in _all_nodes():
+        t = str(getattr(n, "text", "") or "").strip()
+        if not t:
+            continue
+        for p in pats:
+            if re.search(p, t):
+                keys.append(t)
+                break
+    return sorted(keys)
+
+
+def refresh_task_center_by_tabs():
+    """
+    启动防缓存：App 隔夜停留在任务中心时，页面可能仍显示刷新前的旧状态
+    （实测：手动签到成功后，停留的任务中心仍显示「今天 +120」「签到」，
+    切到首页再切回任务后才显示「今日已签到」「看视频 +120」）。
+    因此首次进入任务中心后，主动切到底部「首页」（失败再试「我的」「新片」），
+    再切回「任务」，强制任务中心重新加载当天最新状态，然后回到顶部。
+    全部通过底部 Tab 文本控件定位 + 屏幕比例兜底，兼容不同分辨率。
+    """
+    dismiss_common_popups(in_player=False)
+    if not is_on_task_center():
+        if not ensure_task_center():
+            log("启动防缓存：未能进入任务中心，跳过底部导航刷新")
+            return False
+    before = _task_center_state_snapshot()
+    switched = None
+    for label in ("首页", "我的", "新片"):
+        click_bottom_tab(label)
+        sleep_s(1.0)
+        dismiss_common_popups(in_player=False)
+        if not is_on_task_center():
+            switched = label
             break
-    if not streak:
-        return False
-    day = find_node_text("^第{}天$".format(streak))
-    dp = node_center(day) if day else None
-    if not dp:
-        return False
-    for n in find_all_nodes_text("^已签$"):
-        pos = node_center(n)
-        if pos and abs(pos[0] - dp[0]) <= rx(0.08) and pos[1] > dp[1]:
+        log("启动防缓存：点击「{}」后仍在任务中心，换一个 Tab 再试".format(label))
+    if not switched:
+        log("启动防缓存：未能切离任务中心，仍继续尝试切回「任务」")
+    click_bottom_tab("任务")
+    sleep_s(1.5)
+    dismiss_common_popups(in_player=False)
+    ok = is_on_task_center()
+    if not ok:
+        ok = ensure_task_center()
+    scroll_task_to_top()
+    after = _task_center_state_snapshot()
+    log("启动防缓存：已切换底部「{}」再切回「任务」，任务中心={}，刷新前状态={}，刷新后状态={}".format(
+        switched or "未切离", ok, before, after))
+    if before and after and before != after:
+        log("启动防缓存：任务中心状态在切换底部导航后发生变化，说明原页面为未刷新的旧状态")
+    return ok
+
+
+# ============== 结束收尾：退出动漫共和国并清理其进程 ==============
+
+def _press_home():
+    for fn in (lambda: action.Key.home(), lambda: action.home()):
+        try:
+            fn()
+            return True
+        except Exception:
+            continue
+    return False
+
+
+def _press_recents():
+    for fn in (lambda: action.Key.recents(), lambda: action.recents()):
+        try:
+            fn()
+            return True
+        except Exception:
+            continue
+    return False
+
+
+def _shell_text(cmd):
+    """尝试通过 AScript 内置 shell 执行命令，返回输出文本；不可用时返回 None"""
+    try:
+        res = system.shell(cmd)
+    except Exception:
+        return None
+    if res is None:
+        return None
+    # AScript 的 shell 不可用时返回 code=-1 / error=['Shell died (or access was not granted)']、res=[]，
+    # 此时必须视为「无法检测」(None)，否则会被误判为进程不存在而跳过强行停止。
+    code = getattr(res, "code", 0)
+    if isinstance(code, int) and code != 0:
+        return None
+    err = getattr(res, "error", None)
+    if err:
+        return None
+    out = getattr(res, "res", res)
+    if isinstance(out, (list, tuple)):
+        out = "\n".join(str(x) for x in out)
+    return str(out)
+
+
+def _pkg_process_alive(pkg):
+    """检测指定包名进程是否存活：True/False；无法检测时返回 None"""
+    out = _shell_text("ps -A -o NAME")
+    if out is not None and not out.strip():
+        out = None
+    if out is None or (pkg not in out and "airscript" not in out and "system_server" not in out):
+        out2 = _shell_text("pidof " + pkg)
+        if out2 is None:
+            return None
+        out2 = out2.strip()
+        if not out2:
+            return False
+        return bool(re.search(r"\d+", out2))
+    for line in out.splitlines():
+        name = line.strip().split()[-1] if line.strip() else ""
+        if name == pkg or name.startswith(pkg + ":"):
             return True
     return False
+
+
+def _node_enabled(node):
+    try:
+        v = getattr(node, "enabled", None)
+        if v is None:
+            return True
+        return bool(v)
+    except Exception:
+        return True
+
+
+_FORCE_STOP_LABELS = ("强行停止", "强制停止", "结束运行", "停止运行", "强制结束")
+
+
+def _find_force_stop_button():
+    for label in _FORCE_STOP_LABELS:
+        for n in find_all_nodes_text("^" + label + "$"):
+            if node_center(n):
+                return n, label
+        for n in find_all_nodes_text(label):
+            t = str(getattr(n, "text", "") or "")
+            if node_center(n) and "？" not in t and "?" not in t and len(t) <= 6:
+                return n, label
+    return None, ""
+
+
+def _on_app_info_page():
+    if find_node_text("^应用信息$") or find_node_desc("^应用信息$"):
+        return True
+    if find_node_text("^卸载$") and _find_force_stop_button()[0] is not None:
+        return True
+    return False
+
+
+def _stop_via_app_info():
+    """
+    通用无 root 方案：打开动漫共和国的「应用信息」页，点击「强行停止」（各 ROM 文案兼容），
+    并在确认弹窗中确认。只在确认当前页面是「动漫共和国」的应用信息页后才点击，绝不点「卸载」。
+    """
+    try:
+        system.open_app_setting(cfg.APP_PKG)
+    except Exception as e:
+        log("退出清理：打开应用信息页失败: {}".format(type(e).__name__))
+        return False
+    sleep_s(2.5)
+    page_ok = False
+    for _ in range(4):
+        if _on_app_info_page():
+            page_ok = True
+            break
+        sleep_s(1.0)
+    if not page_ok:
+        log("退出清理：未识别到应用信息页")
+        return False
+    app_name = str(getattr(cfg, "APP_NAME", "动漫共和国"))
+    if not (find_node_text("^" + re.escape(app_name) + "$") or find_node_text(app_name)):
+        log("退出清理：应用信息页未显示「{}」，为避免误操作不点击".format(app_name))
+        return False
+    btn, label = _find_force_stop_button()
+    if btn is None:
+        # 部分 ROM 需要向下滚动才能看到停止按钮
+        action.slide(rx(0.5), ry(0.75), rx(0.5), ry(0.35), 400)
+        sleep_s(1.2)
+        btn, label = _find_force_stop_button()
+    if btn is None:
+        log("退出清理：应用信息页未找到「强行停止」按钮")
+        return False
+    if not _node_enabled(btn):
+        log("退出清理：「{}」按钮不可点击，动漫共和国已不在运行".format(label))
+        return True
+    click_node(btn, "应用信息-" + label)
+    sleep_s(1.5)
+    # 确认弹窗：优先点与停止同义的按钮，其次「确定」；绝不点「取消」
+    for _ in range(3):
+        confirm = None
+        for t in _FORCE_STOP_LABELS + ("确定", "确认", "OK"):
+            for n in find_all_nodes_text("^" + t + "$"):
+                p = node_center(n)
+                if p and p[1] > ry(0.30):
+                    confirm = n
+                    break
+            if confirm is not None:
+                break
+        if confirm is None:
+            break
+        # 若页面已回到应用信息且没有弹窗（停止按钮仍在且没有取消按钮），不再点击
+        if not (find_node_text("^取消$") or find_node_text("强行停止.*[?？]") or find_node_text("要.*停止")):
+            break
+        click_node(confirm, "强行停止-确认")
+        sleep_s(1.5)
+    btn2, label2 = _find_force_stop_button()
+    if btn2 is not None and not _node_enabled(btn2):
+        log("退出清理：已通过应用信息页「{}」停止动漫共和国".format(label2))
+        return True
+    alive = _pkg_process_alive(cfg.APP_PKG)
+    if alive is False:
+        log("退出清理：已通过应用信息页停止动漫共和国（进程已不存在）")
+        return True
+    log("退出清理：应用信息页强行停止后状态未确认（按钮可用={}，进程存活={}）".format(
+        _node_enabled(btn2) if btn2 is not None else "未找到", alive))
+    return alive is False
+
+
+def _clear_via_recents():
+    """
+    兜底方案：打开最近任务，定位「动漫共和国」卡片并向上滑动清除。
+    只滑动目标卡片，绝不点击「全部清除」，避免清掉 AScript 自身。
+    """
+    if not _press_recents():
+        return False
+    sleep_s(2.0)
+    app_name = str(getattr(cfg, "APP_NAME", "动漫共和国"))
+    for attempt in range(5):
+        target = None
+        cands = []
+        try:
+            cands += list(find_all_nodes_text(app_name) or [])
+        except Exception:
+            pass
+        try:
+            n = find_node_desc(".*" + app_name + ".*")
+            if n:
+                cands.append(n)
+        except Exception:
+            pass
+        for n in cands:
+            b = _node_bounds(n)
+            if b and (b[2] - b[0]) >= rx(0.35) and (b[3] - b[1]) >= ry(0.20):
+                target = b
+                break
+        if target:
+            cx = (target[0] + target[2]) // 2
+            cy = (target[1] + target[3]) // 2
+            action.slide(cx, cy, cx, max(ry(0.05), target[1] - ry(0.10)), 300)
+            log("退出清理：最近任务中上滑清除「{}」卡片".format(app_name))
+            sleep_s(1.5)
+            _press_home()
+            sleep_s(1.0)
+            return True
+        # 目标卡片不在中间：横向滑动切换卡片（按比例，从右向左）
+        action.slide(rx(0.80), ry(0.50), rx(0.25), ry(0.50), 350)
+        sleep_s(1.2)
+    log("退出清理：最近任务中未定位到「{}」卡片".format(app_name))
+    _press_home()
+    return False
+
+
+def exit_and_clear_anime_background():
+    """
+    脚本结束后退出动漫共和国并清理其进程（不会影响 AScript 自身 com.aojoy.airscript）。
+    顺序：回到桌面 -> （若有权限）shell am force-stop -> 应用信息页「强行停止」 -> 最近任务定向滑动清除。
+    """
+    log("=== 收尾：退出动漫共和国并清理后台 ===")
+    try:
+        dismiss_common_popups(in_player=False)
+    except Exception:
+        pass
+    _press_home()
+    sleep_s(1.5)
+
+    alive = _pkg_process_alive(cfg.APP_PKG)
+    log("退出清理：清理前动漫共和国进程存活={}".format(alive))
+    if alive is not False:
+        out = _shell_text("am force-stop " + cfg.APP_PKG)
+        if out is not None:
+            sleep_s(1.5)
+            alive = _pkg_process_alive(cfg.APP_PKG)
+            log("退出清理：尝试 shell am force-stop 后进程存活={}（输出: {}）".format(alive, (out or "").strip()[:80]))
+    if alive is not False:
+        if _stop_via_app_info():
+            alive = False
+    if alive is not False:
+        _clear_via_recents()
+        alive = _pkg_process_alive(cfg.APP_PKG)
+
+    _press_home()
+    sleep_s(1.0)
+    anime_alive = _pkg_process_alive(cfg.APP_PKG)
+    as_alive = _pkg_process_alive(cfg.ASCRIPT_PKG)
+    log("退出清理完成：动漫共和国进程存活={}，AScript 进程存活={}".format(anime_alive, as_alive))
+    return anime_alive is False
+
+
+
+def _calendar_today_state():
+    """
+    任务中心顶部签到日历判断今天是否已签到，返回 True / False / None（无法判断）。
+    - 顶部文案「今日已签到，可观看视频金币翻倍领取」=> 已签
+    - 顶部文案「已连签 N 天…」=> 未签
+    - 日历中标签为「今天」的那一格：下方是「已签」=> 已签；下方是「+120」等奖励 => 未签
+    - 已签到后「今天」会变成「第N天」，此时若日历里没有「今天」且有「第N天」为已签，结合顶部文案判断
+    注意：不能用「已连签 N 天」对应的「第N天」下方是否「已签」来判断——未签到时第 N 天是昨天，
+    昨天必然是「已签」，旧逻辑因此把未签到误判为已签到。
+    """
+    if find_node_text("今日已签到"):
+        return True
+    today = find_node_text("^今天$")
+    tp = node_center(today) if today else None
+    if tp:
+        for n in _all_nodes():
+            t = str(getattr(n, "text", "") or "").strip()
+            p = node_center(n)
+            if not p or abs(p[0] - tp[0]) > rx(0.06) or p[1] <= tp[1] or p[1] > tp[1] + ry(0.10):
+                continue
+            if t == "已签":
+                return True
+            if re.match(r"^\+\s*\d+", t):
+                return False
+        return False
+    if find_node_text("已连签"):
+        return False
+    return None
+
+
+def _calendar_shows_today_signed():
+    return _calendar_today_state() is True
+
+
+def _daily_checkin_row_button():
+    """
+    日常任务列表中「每日签到」那一行右侧按钮，返回 (状态, 节点)：
+    状态: sign=「签到」(未签到) / double=「翻倍」「看视频 +120」等(已签到但翻倍未领) /
+          done=「已签到」「已完成」等(签到与翻倍均完成) / None=该行不可见或未识别
+    """
+    title = None
+    for n in find_all_nodes_text("^每日签到$"):
+        p = node_center(n)
+        # 日常任务列表里的「每日签到」位于左侧偏中；顶部签到卡片标题在最左侧，排除
+        if p and p[0] > rx(0.18) and ry(0.10) < p[1] < ry(0.92):
+            title = n
+            break
+    if title is None:
+        if find_node_text("每日签到领金币"):
+            title = find_node_text("每日签到领金币")
+        else:
+            return None, None
+    tp = node_center(title)
+    if not tp:
+        return None, None
+    tol = max(70, ry(0.06))
+    best = None
+    for n in _all_nodes():
+        t = str(getattr(n, "text", "") or "").strip()
+        p = node_center(n)
+        if not t or not p or p[0] < rx(0.62) or abs(p[1] - tp[1]) > tol:
+            continue
+        state = None
+        if t == "签到" or t == "立即签到":
+            state = "sign"
+        elif t == "翻倍" or re.match(r"^看视频\s*\+?\d*", t) or "翻倍" in t:
+            state = "double"
+        elif t in ("已签到", "已完成", "已领取", "明日再来"):
+            state = "done"
+        if state:
+            if best is None or abs(p[1] - tp[1]) < best[2]:
+                best = (state, n, abs(p[1] - tp[1]))
+    if best:
+        return best[0], best[1]
+    return None, None
+
+
+def _locate_daily_checkin_row():
+    """滚动任务中心直到日常任务「每日签到」行可见，返回 (状态, 节点)"""
+    state, node = _daily_checkin_row_button()
+    if state:
+        return state, node
+    for _ in range(2):
+        scroll_task_page("down")
+        state, node = _daily_checkin_row_button()
+        if state:
+            return state, node
+    for _ in range(3):
+        scroll_task_page("up")
+        state, node = _daily_checkin_row_button()
+        if state:
+            return state, node
+    return None, None
 
 
 def _mark_checkin_already_done(reason):
@@ -1146,6 +1765,38 @@ def _mark_checkin_already_done(reason):
     STATS["checkin_done"] = True
     STATS["checkin_double_done"] = True
     STATS["checkin_already_done"] = True
+
+
+def _do_checkin_double(node, label):
+    click_node(node, label)
+    sleep_s(2.5)
+    # 有的版本点击后先弹出「看视频再领」确认弹窗
+    again = find_node_text("看视频再领")
+    if again:
+        click_node(again, "弹窗-看视频再领")
+    ok = watch_reward_ad("签到翻倍广告")
+    if ok:
+        STATS["checkin_double_done"] = True
+    sleep_s(2.0)
+    dismiss_home_or_checkin_popup()
+    dismiss_common_popups(in_player=False)
+    if not ok and not reached_ad_limit():
+        # 翻倍入口若只弹出了插屏等非激励广告，回到任务中心后重试一次
+        ensure_task_center()
+        dismiss_common_popups(in_player=False)
+        st_retry, node_retry = _locate_daily_checkin_row()
+        if st_retry == "double" and node_retry is not None:
+            log("签到翻倍尚未领取，重新点击翻倍入口重试一次")
+            click_node(node_retry, "签到卡片-翻倍(重试)")
+            sleep_s(2.5)
+            again = find_node_text("看视频再领")
+            if again:
+                click_node(again, "弹窗-看视频再领(重试)")
+            if watch_reward_ad("签到翻倍广告(重试)"):
+                STATS["checkin_double_done"] = True
+            sleep_s(2.0)
+            dismiss_home_or_checkin_popup()
+            dismiss_common_popups(in_player=False)
 
 
 def do_daily_checkin():
@@ -1158,49 +1809,45 @@ def do_daily_checkin():
         log("未能进入任务中心，跳过签到")
         return
 
-    # 日常任务区「每日签到」卡片右侧按钮为「已签到」=> 签到与翻倍均已完成
-    btn_signed = find_node_text("^已签到$")
-    btn_double_card = find_node_text("^翻倍$")
-    btn_signin = find_node_text("^签到$")
+    state, node = _locate_daily_checkin_row()
+    cal = _calendar_today_state()
+    log("签到状态检测：日常任务「每日签到」行按钮={}，顶部日历={}".format(
+        state or "未识别", {True: "已签", False: "未签", None: "未知"}[cal]))
 
-    if btn_signed and not btn_double_card:
+    if state == "done":
         _mark_checkin_already_done("日常任务卡片「已签到」")
         return
 
-    # 停在顶部时只能看到签到日历，看不到日常任务卡片的「已签到」按钮；
-    # 先用顶部日历判断，再向下滚动到日常任务区核对卡片按钮状态
-    if not btn_double_card and not btn_signin:
-        calendar_signed = _calendar_shows_today_signed()
-        if calendar_signed or not find_node_text("每日签到领金币"):
-            scroll_task_page("down")
-            btn_signed = find_node_text("^已签到$")
-            btn_double_card = find_node_text("^翻倍$")
-            btn_signin = find_node_text("^签到$")
-            if btn_signed and not btn_double_card:
-                _mark_checkin_already_done("日常任务卡片「已签到」")
-                return
-        if calendar_signed and not btn_double_card and not btn_signin:
-            _mark_checkin_already_done("顶部签到日历显示今日已签")
+    if state == "double":
+        STATS["checkin_done"] = True
+        STATS["checkin_already_done"] = True
+        if reached_ad_limit():
+            log("已达到本次广告上限，跳过签到翻倍")
             return
-        if not btn_signed and not btn_double_card and not btn_signin and not find_node_text("每日签到"):
-            scroll_task_page("up")
-            if _calendar_shows_today_signed():
-                _mark_checkin_already_done("顶部签到日历显示今日已签")
-                return
-            btn_double_card = find_node_text("^翻倍$")
-            btn_signin = find_node_text("^签到$")
+        log("今日已签到，翻倍尚未领取，开始领取签到翻倍")
+        _do_checkin_double(node, "签到卡片-翻倍")
+        st2, _ = _locate_daily_checkin_row()
+        if st2 == "done":
+            STATS["checkin_double_done"] = True
+        log("签到翻倍处理后，日常任务「每日签到」行按钮={}".format(st2 or "未识别"))
+        return
 
-    if btn_signin:
-        click_node(btn_signin, "日常任务-签到")
-        sleep_s(2.5)
-    elif btn_double_card:
-        click_node(btn_double_card, "签到卡片-翻倍")
+    if state is None and cal is True:
+        _mark_checkin_already_done("顶部显示今日已签到")
+        return
+
+    if state == "sign":
+        click_node(node, "日常任务-签到")
         sleep_s(2.5)
     else:
+        scroll_task_to_top()
         today_node = find_node_text("^今天$")
-        if today_node:
-            click_node(today_node, "签到卡片-今天")
+        if today_node and cal is False:
+            click_node(today_node, "签到日历-今天")
             sleep_s(2.5)
+        else:
+            log("未找到签到入口，签到状态未确认")
+            return
 
     if find_node_text("恭喜获得金币") and find_node_text("看视频再领"):
         STATS["checkin_done"] = True
@@ -1213,12 +1860,31 @@ def do_daily_checkin():
 
     btn_video_again = find_node_text("看视频再领")
     if btn_video_again and not reached_ad_limit():
+        STATS["checkin_done"] = True
         click_node(btn_video_again, "弹窗-看视频再领")
         if watch_reward_ad("签到翻倍广告"):
             STATS["checkin_double_done"] = True
         sleep_s(2.0)
+        dismiss_home_or_checkin_popup()
+        return
 
     dismiss_home_or_checkin_popup()
+    dismiss_common_popups(in_player=False)
+    # 签到后翻倍入口可能变成日常任务行的「看视频 +120」按钮
+    st2, node2 = _locate_daily_checkin_row()
+    if st2 in ("sign", "double", "done"):
+        STATS["checkin_done"] = True
+    if st2 == "double" and not reached_ad_limit():
+        log("签到完成，日常任务行出现翻倍按钮，继续领取签到翻倍")
+        _do_checkin_double(node2, "签到卡片-翻倍")
+        st3, _ = _locate_daily_checkin_row()
+        if st3 == "done":
+            STATS["checkin_double_done"] = True
+    elif st2 == "done":
+        STATS["checkin_double_done"] = True
+    elif st2 == "sign":
+        STATS["checkin_done"] = False
+        log("签到后日常任务行仍显示「签到」，签到未确认成功")
 
 
 def do_svip_videos():
@@ -1262,10 +1928,23 @@ def do_svip_videos():
                 break
 
         if not target:
-            log("未找到可用的 SVIP「看视频」按钮（今日已全部领取）")
-            if round_idx == 1:
-                STATS["svip_already_done"] = True
-            STATS["svip_done"] = True
+            prog = find_node_text(r"今日已看\s*\d+\s*/\s*3")
+            prog_txt = str(getattr(prog, "text", "") or "") if prog else ""
+            if prog_txt and not re.search(r"3\s*/\s*3", prog_txt):
+                log("SVIP 显示「{}」但未找到「看视频」按钮，不判定完成，稍后重试".format(prog_txt))
+                scroll_task_page("up")
+                sleep_s(1.0)
+                continue
+            if not find_node_text("领SVIP"):
+                log("未看到 SVIP 卡片，不判定完成，稍后重试")
+                continue
+            if _svip_cards_all_claimed():
+                log("「看视频 领SVIP 尊享」3 张卡均已领取，今日已完成")
+                if round_idx == 1:
+                    STATS["svip_already_done"] = True
+                STATS["svip_done"] = True
+                return
+            log("未找到可用的 SVIP「看视频」按钮，且未确认已全部领取，本轮不判定完成")
             return
 
         click_node(target, "SVIP-看视频(第{}轮)".format(round_idx))
@@ -1381,11 +2060,18 @@ def do_coin_ads():
             return
 
         btn = find_row_button_by_title("看广告领金币", "去观看")
+        if not find_node_text("看广告领金币"):
+            log("未找到「看广告领金币」任务行，不判定完成")
+            return
+
         if not btn:
-            log("「看广告领金币」已无「去观看」按钮（今日已全部完成）")
-            if round_idx == 1:
-                STATS["coin_already_done"] = True
-            STATS["coin_done"] = True
+            if _coin_row_done():
+                log("「看广告领金币」今日已完成 (3/3)，跳过")
+                if round_idx == 1:
+                    STATS["coin_already_done"] = True
+                STATS["coin_done"] = True
+                return
+            log("「看广告领金币」行可见但未找到「去观看」，且未显示完成状态，不判定完成")
             return
 
         title_node = find_node_text("看广告领金币")
@@ -2063,6 +2749,9 @@ def main():
         log("错误：无法进入动漫共和国「任务中心」，结束运行")
         return
 
+    # 启动防缓存：即使已经停在任务中心，也切一次底部导航再切回，拿当天最新状态
+    refresh_task_center_by_tabs()
+
     run_start = time.time()
     do_daily_checkin()
     do_svip_videos()
@@ -2094,6 +2783,12 @@ def _run_safe():
         main()
     except Exception:
         log("未捕获异常:\n" + traceback.format_exc())
+    finally:
+        # 正常结束、全部已完成自动停止或异常结束，都在 TG 通知之后退出并清理动漫共和国
+        try:
+            exit_and_clear_anime_background()
+        except Exception:
+            log("退出清理异常（忽略）:\n" + traceback.format_exc())
 
 
 _run_safe()

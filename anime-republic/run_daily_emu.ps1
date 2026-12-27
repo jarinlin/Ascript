@@ -155,11 +155,12 @@ function Test-AScriptReady {
     return $false
 }
 
-function Get-TodayStart {
-    $today = Get-Date -Format "yyyy-MM-dd"
+function Get-FreshStart([string]$minTimestamp) {
     $lines = (& $adb -s $dev shell "grep '=== START' $runLog" 2>&1) | ForEach-Object { "$_".Trim() }
     foreach ($l in $lines) {
-        if ($l -match [regex]::Escape("=== START $today")) { return $l }
+        if ($l -match '=== START (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) ===') {
+            if ($Matches[1] -ge $minTimestamp) { return $l }
+        }
     }
     return $null
 }
@@ -213,6 +214,7 @@ Write-Log "已强制停止动漫共和国（冷启动，避免隔夜缓存页面
 Start-Sleep -Seconds 1
 
 # 4. 触发脚本（失败自动重试，必要时先停止旧实例 / 重做转发 / 拉起 AScript）
+$minStartTs = (Get-Date).AddSeconds(-15).ToString("yyyy-MM-dd HH:mm:ss")
 $triggered = $false
 for ($attempt = 1; $attempt -le 4; $attempt++) {
     $r = Invoke-LocalApi "$base/api/model/run?name=$ModelName" 15
@@ -242,11 +244,11 @@ if (-not $triggered) {
     exit 1
 }
 
-# 5. 确认脚本确实开始运行：run.log 出现今天的 START 记录
+# 5. 确认脚本确实开始运行：run.log 出现本次触发后的 START 记录（避免同日重跑误命中旧日志）
 $started = $null
 for ($i = 0; $i -lt 6; $i++) {
     Start-Sleep -Seconds 5
-    $started = Get-TodayStart
+    $started = Get-FreshStart $minStartTs
     if ($started) { break }
 }
 Hide-Mumu

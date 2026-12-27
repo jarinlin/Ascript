@@ -431,11 +431,23 @@ def handle_miui_permission_dialog(allow=True):
     return False
 
 
+def _is_checkin_dialog_open():
+    """判断是否正停留在签到弹窗/恭喜获得金币弹窗（精准区分任务中心主页面）"""
+    if find_node_text("恭喜获得金币") or find_node_text("看视频，奖励翻倍") or find_node_text("看视频再领"):
+        return True
+    if find_node_text("^立即签到$") or find_node_text("^今日已签到$"):
+        return True
+    # 签到弹窗覆盖时，当前焦点窗口不含底部导航「我的」Tab 且不含「领SVIP」
+    if find_node_text("每日签到") and not _find_bottom_tab("我的") and not find_node_text("领SVIP"):
+        return True
+    return False
+
+
 def is_on_task_center():
-    """判断是否在动漫共和国「任务中心」主页面（排除半透明奖励弹窗遮挡）"""
+    """判断是否在动漫共和国「任务中心」主页面（排除签到/奖励/插屏弹窗遮挡）"""
     if get_foreground_pkg() != cfg.APP_PKG:
         return False
-    if find_node_text("恭喜获得金币") or find_node_text("视频加载中") or find_node_text("看视频再领"):
+    if find_node_text("视频加载中") or _is_checkin_dialog_open():
         return False
     if is_interstitial_showing():
         return False  # 插屏广告覆盖在任务中心上，不能当作已在任务中心
@@ -446,18 +458,28 @@ def is_on_task_center():
 
 def dismiss_home_or_checkin_popup():
     """关闭首页/任务页可能弹出的非目标弹窗（如签到完成/恭喜获得金币弹窗）"""
-    if find_node_text("今日已签到") or find_node_text("每日签到领金币") or find_node_text("恭喜获得金币"):
-        close_btn = find_node_desc("关闭") or find_node_text("^[xX×✕]$")
-        if close_btn:
-            click_node(close_btn, "关闭签到/奖励弹窗")
-            sleep_s(1.5)
+    if not _is_checkin_dialog_open():
+        return False
+    close_btn = find_node_desc(".*关闭.*") or find_node_text("^[xX×✕✖]$") or find_node_text("^关闭$")
+    if close_btn:
+        click_node(close_btn, "关闭签到/奖励弹窗")
+        sleep_s(1.5)
+        if not _is_checkin_dialog_open():
             return True
-        if find_node_text("恭喜获得金币"):
-            log("未找到关闭控件，点击恭喜获得金币弹窗底部 X 兜底坐标")
-            action.click(rx(0.50), ry(0.775))
-            sleep_s(1.5)
+    if find_node_text("恭喜获得金币"):
+        log("未找到关闭控件，点击恭喜获得金币弹窗底部 X 兜底坐标")
+        action.click(rx(0.50), ry(0.775))
+        sleep_s(1.5)
+        if not _is_checkin_dialog_open():
             return True
-    return False
+    log("签到/奖励弹窗无明确关闭控件，按返回键关闭")
+    press_back()
+    sleep_s(1.5)
+    if _is_checkin_dialog_open():
+        log("返回键后签到/奖励弹窗仍在，点击顶部空白处关闭")
+        action.click(rx(0.50), ry(0.08))
+        sleep_s(1.5)
+    return not _is_checkin_dialog_open()
 
 
 # ============== 通用弹窗拦截（非目标弹窗） ==============
@@ -852,6 +874,65 @@ def dismiss_common_popups(in_player=False):
     return False
 
 
+def log_screen_diagnostics(context="页面诊断"):
+    """进入目标页面失败时记录当前前台包名、插屏状态、可见控件文本及 OCR 兜底，避免盲区"""
+    try:
+        pkg = get_foreground_pkg()
+        inter = is_interstitial_showing()
+        texts = []
+        seen = set()
+        for n in _all_nodes():
+            for raw in (getattr(n, "text", None), _node_desc(n)):
+                t = str(raw or "").strip()
+                if t and t not in seen:
+                    seen.add(t)
+                    texts.append(t)
+                if len(texts) >= 18:
+                    break
+            if len(texts) >= 18:
+                break
+        node_summary = " | ".join(texts)[:260]
+        ocr_summary = ""
+        if len(texts) < 4:
+            try:
+                items = ocr_all()
+                ocr_texts = [str(it.get("text", "")).strip() for it in items if str(it.get("text", "")).strip()]
+                ocr_summary = " | ".join(ocr_texts[:18])[:260]
+            except Exception:
+                ocr_summary = "(OCR异常)"
+        msg = "诊断[{}]: pkg={} | 插屏={} | 控件({})=[{}]".format(
+            context, pkg or "未知", inter, len(texts), node_summary
+        )
+        if ocr_summary:
+            msg += " | OCR=[{}]".format(ocr_summary)
+        log(msg)
+    except Exception as e:
+        log("诊断[{}]异常: {}".format(context, e))
+
+
+def cold_restart_anime_app(reason=""):
+    """强行停止动漫共和国并冷启动拉回前台（用于切 Tab 异常/页面卡死时恢复）"""
+    log("执行冷重启恢复（{}）...".format(reason or "页面恢复"))
+    stopped = False
+    try:
+        out = _shell_text("am force-stop {}".format(cfg.APP_PKG))
+        if out is not None and _pkg_process_alive(cfg.APP_PKG) is False:
+            stopped = True
+            log("冷重启：已通过 am force-stop 停止动漫共和国")
+    except Exception:
+        pass
+    if not stopped:
+        try:
+            _press_home()
+            sleep_s(1.0)
+            stopped = _stop_via_app_info()
+        except Exception as e:
+            log("冷重启：应用信息页停止异常: {}".format(e))
+    sleep_s(1.5)
+    bring_anime_to_front(5.0)
+    return stopped
+
+
 def ensure_task_center(max_retry=6):
     """确保打开动漫共和国并切到「任务」Tab"""
     for i in range(max_retry):
@@ -903,14 +984,17 @@ def ensure_task_center(max_retry=6):
         action.click(rx(0.625), ry(0.966))
         sleep_s(2.5)
 
-    return is_on_task_center()
+    ok = is_on_task_center()
+    if not ok:
+        log_screen_diagnostics("ensure_task_center失败")
+    return ok
 
 
 def parse_required_seconds(items):
     """从广告文案（如「看10秒可直接拿奖励」「浏览15秒」「体验8秒」）解析需要停留的秒数"""
     for it in items:
         txt = str(it.get("text", ""))
-        m = re.search(r"(?:看|浏览|体验|停留|试玩)s*(d+)s*秒", txt)
+        m = re.search(r"(?:看|浏览|体验|停留|试玩)\s*(\d+)\s*秒", txt)
         if m:
             sec = int(m.group(1))
             if 3 <= sec <= 60:
@@ -924,7 +1008,7 @@ def extract_countdown_sec(items, top_bar_max_y):
     cd_node, _ = find_first_node_by_ids(COUNTDOWN_IDS)
     if cd_node is not None:
         ntxt = str(getattr(cd_node, "text", "") or "")
-        m = re.search(r"(d+)s*[sS秒]", ntxt) or re.search(r"(d+)", ntxt)
+        m = re.search(r"(\d+)\s*[sS秒]", ntxt) or re.search(r"(\d+)", ntxt)
         if m:
             val = int(m.group(1))
             if 1 <= val <= 90:
@@ -936,11 +1020,11 @@ def extract_countdown_sec(items, top_bar_max_y):
             continue
         txt = str(it.get("text", "")).strip()
         for pat in (
-            r"观看s*(d+)s*秒",
-            r"奖励将于s*(d+)s*[sS秒]",
-            r"(d+)s*[sS秒](?:后可领|可领|后|跳过)",
-            r"(?:跳过|再看)s*(d+)",
-            r"^(d{1,2})s*[sS秒]?$",
+            r"观看\s*(\d+)\s*秒",
+            r"奖励将于\s*(\d+)\s*[sS秒]",
+            r"(\d+)\s*[sS秒](?:后可领|可领|后|跳过)",
+            r"(?:跳过|再看)\s*(\d+)",
+            r"^(\d{1,2})\s*[sS秒]?$",
         ):
             m = re.search(pat, txt)
             if m:
@@ -1142,7 +1226,7 @@ def watch_reward_ad(tag="广告"):
 
         # 4b0. 倍孜 / ASNP「提前领奖 / 获取加速机会」弹窗 OCR 兜底（防止原生 ID 未取到时卡死）
         is_privilege_popup = bool(
-            ocr_match(items, r"[提堤]前领[奖獎]|继续领[奖獎]|机会只有一次|抓住机会.{0,4}领取奖励|获取加速机会|点击进入浏览s*d+s*秒")
+            ocr_match(items, r"[提堤]前领[奖獎]|继续领[奖獎]|机会只有一次|抓住机会.{0,4}领取奖励|获取加速机会|点击进入浏览\s*\d+\s*秒")
         )
         if not reward_earned and is_privilege_popup:
             # 优先点弹窗底部的「残忍离开」关闭提前领奖弹窗，安全恢复主视频倒计时（不跳出不卡 WebView）
@@ -1188,7 +1272,7 @@ def watch_reward_ad(tag="广告"):
         if not reward_earned and jump_done_count < 2:
             must_click_prompt = ocr_match(
                 items,
-                r"点击.{0,4}拿奖励|点击.{0,4}领奖励|点击浏览s*d+s*秒|点击继续浏览s*d+s*秒|点击可获得奖励|点击广告领取奖励|需要浏览页面才能领取奖励",
+                r"点击.{0,4}拿奖励|点击.{0,4}领奖励|点击浏览\s*\d+\s*秒|点击继续浏览\s*\d+\s*秒|点击可获得奖励|点击广告领取奖励|需要浏览页面才能领取奖励",
             )
             if must_click_prompt:
                 jump_btn = ocr_match(
@@ -1214,7 +1298,7 @@ def watch_reward_ad(tag="广告"):
             close_node, close_id = find_first_node_by_ids(AD_CLOSE_IDS)
             if close_node is not None:
                 ntxt = str(getattr(close_node, "text", "") or "")
-                still_counting = (not reward_earned) and bool(re.search(r"d+s*[sS秒]", ntxt))
+                still_counting = (not reward_earned) and bool(re.search(r"\d+\s*[sS秒]", ntxt))
                 if not still_counting:
                     click_node(close_node, "原生关闭-" + close_id)
                     sleep_s(2.5)
@@ -1295,7 +1379,7 @@ def watch_reward_ad(tag="广告"):
             close_node, close_id = find_first_node_by_ids(AD_CLOSE_IDS)
             if close_node is not None:
                 ntxt = str(getattr(close_node, "text", "") or "")
-                if not re.search(r"d+s*[sS秒]", ntxt) or elapsed_play > 55:
+                if not re.search(r"\d+\s*[sS秒]", ntxt) or elapsed_play > 55:
                     log("播放超 {:.0f}s，尝试点击原生关闭 [{}]".format(elapsed_play, close_id))
                     click_node(close_node, "超时原生关闭-" + close_id)
                     sleep_s(2.5)
@@ -1393,14 +1477,15 @@ def refresh_task_center_by_tabs():
             return False
     before = _task_center_state_snapshot()
     switched = None
-    for label in ("首页", "我的", "新片"):
+    for label in ("首页", "首页", "我的", "新片"):
+        dismiss_common_popups(in_player=False)
         click_bottom_tab(label)
         sleep_s(1.0)
         dismiss_common_popups(in_player=False)
         if not is_on_task_center():
             switched = label
             break
-        log("启动防缓存：点击「{}」后仍在任务中心，换一个 Tab 再试".format(label))
+        log("启动防缓存：点击「{}」后仍在任务中心，继续尝试切离".format(label))
     if not switched:
         log("启动防缓存：未能切离任务中心，仍继续尝试切回「任务」")
     click_bottom_tab("任务")
@@ -1409,7 +1494,12 @@ def refresh_task_center_by_tabs():
     ok = is_on_task_center()
     if not ok:
         ok = ensure_task_center()
-    scroll_task_to_top()
+    if not ok:
+        log_screen_diagnostics("启动防缓存-切回任务失败")
+        cold_restart_anime_app("启动防缓存切回任务失败")
+        ok = ensure_task_center(max_retry=8)
+    if ok:
+        scroll_task_to_top()
     after = _task_center_state_snapshot()
     log("启动防缓存：已切换底部「{}」再切回「任务」，任务中心={}，刷新前状态={}，刷新后状态={}".format(
         switched or "未切离", ok, before, after))
@@ -1820,7 +1910,6 @@ def do_daily_checkin():
 
     if state == "double":
         STATS["checkin_done"] = True
-        STATS["checkin_already_done"] = True
         if reached_ad_limit():
             log("已达到本次广告上限，跳过签到翻倍")
             return
@@ -1894,9 +1983,10 @@ def do_svip_videos():
     log("=== [2/3] 检查「看视频 领SVIP 尊享」===")
     dismiss_common_popups(in_player=False)
     if not ensure_task_center():
+        log("未能进入任务中心，跳过「看视频 领SVIP 尊享」")
         return
 
-    for round_idx in range(1, 5):
+    for round_idx in range(1, 7):
         if reached_ad_limit():
             log("已达到本次试跑广告上限 ({})，停止 SVIP 任务".format(cfg.MAX_ADS_PER_RUN))
             return
@@ -1951,6 +2041,10 @@ def do_svip_videos():
         if watch_reward_ad("SVIP 广告 #{}".format(round_idx)):
             STATS["svip_watched"] += 1
         sleep_s(2.0)
+
+    if not STATS.get("svip_done") and ensure_task_center():
+        if find_node_text(r"今日已看\s*3\s*/\s*3") or _svip_cards_all_claimed():
+            STATS["svip_done"] = True
 
 
 
@@ -2036,9 +2130,10 @@ def do_coin_ads():
     log("=== [3/3] 检查「看广告领金币」===")
     dismiss_common_popups(in_player=False)
     if not ensure_task_center():
+        log("未能进入任务中心，跳过「看广告领金币」")
         return
 
-    for round_idx in range(1, 5):
+    for round_idx in range(1, 7):
         if reached_ad_limit():
             log("已达到本次试跑广告上限 ({})，停止金币广告任务".format(cfg.MAX_ADS_PER_RUN))
             return
@@ -2081,12 +2176,19 @@ def do_coin_ads():
                 p_pos = node_center(p_node)
                 if p_pos and abs(p_pos[1] - t_pos[1]) < max(65, ry(0.06)):
                     log("「看广告领金币」已达成 (3/3)，完成！")
+                    if round_idx == 1:
+                        STATS["coin_already_done"] = True
+                    STATS["coin_done"] = True
                     return
 
         click_node(btn, "看广告领金币-去观看(第{}轮)".format(round_idx))
         if watch_reward_ad("金币广告 #{}".format(round_idx)):
             STATS["coin_ads_watched"] += 1
         sleep_s(2.0)
+
+    if not STATS.get("coin_done") and ensure_task_center():
+        if _coin_row_done():
+            STATS["coin_done"] = True
 
 
 
@@ -2677,7 +2779,7 @@ def build_summary(elapsed_sec, coins):
     lines = [header, "时间: {}".format(time.strftime("%Y-%m-%d %H:%M"))]
 
     if cfg.ENABLE_CHECKIN:
-        if STATS.get("checkin_already_done"):
+        if STATS.get("checkin_already_done") and STATS.get("checkin_double_done"):
             lines.append("签到: 已完成")
             lines.append("签到翻倍: 已完成")
         else:
@@ -2740,7 +2842,7 @@ def main():
         boot_items = []
     if (
         priv_boot is not None
-        or ocr_match(boot_items, r"[提堤]前领[奖獎]|继续领[奖獎]|观看s*d+s*秒广告|奖励将于s*d+|点击跳转拿奖励|点击下载拿奖励|残忍离开")
+        or ocr_match(boot_items, r"[提堤]前领[奖獎]|继续领[奖獎]|观看\s*\d+\s*秒广告|奖励将于\s*\d+|点击跳转拿奖励|点击下载拿奖励|残忍离开")
     ) and not ocr_match(boot_items, r"日常任务"):
         log("启动时检测到未完成的激励广告页面，先继续处理当前广告")
         watch_reward_ad("启动时广告")
@@ -2765,6 +2867,30 @@ def main():
             STATS["watch_reward"] = str(STATS.get("watch_reward", "")) + "（异常中断）"
     else:
         log("「看视频领奖励（60 分钟）」开关未开启，跳过")
+
+    # 补跑兜底：若前面签到/翻倍/SVIP/金币广告有未确认完成项（例如启动切 Tab 异常），
+    # 在看番结束任务中心恢复可用后再补跑一轮
+    need_checkin = cfg.ENABLE_CHECKIN and not (STATS.get("checkin_done") and STATS.get("checkin_double_done"))
+    need_svip = cfg.ENABLE_SVIP_VIDEOS and not STATS.get("svip_done")
+    need_coin = cfg.ENABLE_COIN_ADS and not STATS.get("coin_done")
+    if (need_checkin or need_svip or need_coin) and not reached_ad_limit():
+        missing = []
+        if need_checkin:
+            missing.append("签到/翻倍")
+        if need_svip:
+            missing.append("SVIP")
+        if need_coin:
+            missing.append("金币广告")
+        log("=== [补跑] 检测到未确认完成任务 [{}]，重新进入任务中心补跑 ===".format(", ".join(missing)))
+        if not ensure_task_center():
+            cold_restart_anime_app("补跑前未能进入任务中心")
+            ensure_task_center(max_retry=8)
+        if need_checkin:
+            do_daily_checkin()
+        if need_svip:
+            do_svip_videos()
+        if need_coin:
+            do_coin_ads()
 
     coins = None
     try:

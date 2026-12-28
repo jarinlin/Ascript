@@ -131,7 +131,7 @@ function Test-AScriptReady {
 function Get-FreshStart([string]$minTimestamp) {
     $lines = (& $adb -s $dev shell "grep '=== START' $runLog" 2>&1) | ForEach-Object { "$_".Trim() }
     foreach ($l in $lines) {
-        if ($l -match '=== START (d{4}-d{2}-d{2} d{2}:d{2}:d{2}) ===') {
+        if ($l -match '=== START (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) ===') {
             if ($Matches[1] -ge $minTimestamp) { return $l }
         }
     }
@@ -209,7 +209,7 @@ $triggered = $false
 for ($attempt = 1; $attempt -le 4; $attempt++) {
     $r = Invoke-LocalApi "$base/api/model/run?name=$ModelName" 15
     Write-Log ("第 $attempt 次触发: HTTP " + $r.Http + " 响应: " + $r.Body)
-    if ($r.Http -eq "200" -and $r.Body -match '"code"s*:s*1') {
+    if ($r.Http -eq "200" -and $r.Body -match '"code"\s*:\s*1\b') {
         $triggered = $true
         break
     }

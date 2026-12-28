@@ -144,7 +144,8 @@ Write-Log ("使用 adb: " + $adb)
 # 1. 连接模拟器
 & $adb connect $dev 2>&1 | Out-Null
 $state = (& $adb -s $dev get-state 2>&1) -join ""
-if ($state -notmatch "device") {
+# get-state 在设备不存在时返回 error: device ... not found，其中也含 "device"，必须精确等于 device 才算已连接
+if ($state.Trim() -ne "device") {
     Write-Log "模拟器未就绪，尝试启动 MuMu 12..."
     if ($mumuMgr -and (Test-Path -LiteralPath $mumuMgr)) {
         Start-Process -FilePath $mumuMgr -ArgumentList "api -v 0 launch_player" -WindowStyle Hidden

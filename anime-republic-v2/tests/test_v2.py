@@ -476,3 +476,31 @@ class TestSimulatedAdLoop(unittest.TestCase):
         self.assertEqual(mod._coin_row_progress(), 1)
         mod.find_node_text = lambda p: None
         self.assertIsNone(mod._coin_row_progress())
+
+    def test_svip_progress_ignores_other_tasks_claimed_labels(self):
+        mod = self._load()
+        mod.SCREEN_W, mod.SCREEN_H = 720, 1280
+        header = _FakeNode((40, 250, 300, 290), text="看视频 领SVIP 尊享")
+        card1 = _FakeNode((60, 330, 140, 360), text="已领取")
+        card2 = _FakeNode((260, 330, 340, 360), text="已领取")
+        other_done = _FakeNode((600, 900, 690, 940), text="已完成")
+        other_claimed = _FakeNode((600, 1000, 690, 1040), text="已领取")
+        mod.find_node_text = lambda p: header if p == "领SVIP" else None
+        mod.find_all_nodes_text = lambda p: [card1, card2, other_done, other_claimed] if p == "^已领取$" else []
+        self.assertEqual(mod._svip_progress(), ("claimed", 2))
+        # 「今日已看 n/3」存在时优先使用它
+        today = _FakeNode((40, 300, 200, 330), text="今日已看 1/3")
+        mod.find_node_text = lambda p: today if "今日已看" in p else (header if p == "领SVIP" else None)
+        self.assertEqual(mod._svip_progress(), ("today", 1))
+        mod.find_node_text = lambda p: None
+        self.assertIsNone(mod._svip_progress())
+
+    def test_svip_recount_uses_svip_only_progress(self):
+        src = (ROOT / "__init__.py").read_text(encoding="utf-8")
+        self.assertNotIn('len(find_all_nodes_text(r"^已领取$|^已完成$"))', src)
+        start = src.index("def do_svip_videos():")
+        end = src.index("def _node_bounds(", start)
+        block = src[start:end]
+        self.assertIn("before_svip = _svip_progress()", block)
+        self.assertIn("after_svip = _svip_progress()", block)
+        self.assertIn("ensure_task_center()", block[block.index("ad_ok = watch_reward_ad"):])

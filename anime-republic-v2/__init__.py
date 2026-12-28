@@ -2296,15 +2296,22 @@ def do_svip_videos():
             log("未找到可用的 SVIP「看视频」按钮，且未确认已全部领取，本轮不判定完成")
             return
 
-        before_svip = len(find_all_nodes_text(r"^已领取$|^已完成$"))
+        before_svip = _svip_progress()
         click_node(target, "SVIP看视频(第{}轮)".format(round_idx))
         ad_ok = watch_reward_ad("SVIP 广告 #{}".format(round_idx))
         if ad_ok:
             STATS["svip_watched"] += 1
         else:
             sleep_s(1.2)
-            after_svip = len(find_all_nodes_text(r"^已领取$|^已完成$"))
-            if after_svip > before_svip:
+            ensure_task_center()
+            after_svip = _svip_progress()
+            progressed = (
+                before_svip is not None
+                and after_svip is not None
+                and before_svip[0] == after_svip[0]
+                and after_svip[1] > before_svip[1]
+            )
+            if progressed:
                 log("SVIP 插屏广告关闭后进度已推进 ({} -> {})，计入本轮完成".format(before_svip, after_svip), "COMPAT")
                 STATS["svip_watched"] += 1
                 STATS["interstitial_counted"] += 1
@@ -2335,6 +2342,27 @@ def _node_bounds(node):
         if isinstance(r, (list, tuple)) and len(r) == 4 and r[2] > r[0] and r[3] > r[1]:
             return int(r[0]), int(r[1]), int(r[2]), int(r[3])
     return None
+
+
+def _svip_progress():
+    """读取 SVIP 任务自身进度，返回 (来源, 数值)；读不到返回 None。
+    优先用「今日已看 n/3」；否则数 SVIP 标题下方区域内的「已领取」卡片数。
+    不统计屏幕上其它任务的「已领取」/「已完成」，避免把别的任务状态变化误当成 SVIP 进度推进。"""
+    prog = find_node_text(r"今日已看\s*\d+\s*/\s*3")
+    if prog is not None:
+        m = re.search(r"今日已看\s*(\d+)\s*/\s*3", str(getattr(prog, "text", "") or ""))
+        if m:
+            return ("today", int(m.group(1)))
+    header = find_node_text("领SVIP")
+    hp = node_center(header) if header else None
+    if not hp:
+        return None
+    claimed = 0
+    for n in find_all_nodes_text("^已领取$"):
+        p = node_center(n)
+        if p and hp[1] < p[1] < hp[1] + ry(0.20):
+            claimed += 1
+    return ("claimed", claimed)
 
 
 def _svip_cards_all_claimed():

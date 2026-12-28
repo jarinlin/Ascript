@@ -73,6 +73,11 @@ DOWNLOAD_CONFIRM_CONTEXT_RE = re.compile(
 DOWNLOAD_CONFIRM_CANCEL_RE = re.compile(
     r"^(取消|暂不下载|暂不安装|拒绝|不允许|放弃|关闭|以后再说)$"
 )
+# 广告播放页内的下载/安装确认：只认明确的取消类文字。「关闭」在广告页通常是广告自身的关闭按钮，
+# 奖励未达成时点它会弹出挽留/直接退出广告，因此广告页内不把「关闭」当作取消按钮。
+DOWNLOAD_CONFIRM_CANCEL_IN_AD_RE = re.compile(
+    r"^(取消|暂不下载|暂不安装|拒绝|不允许|放弃|以后再说)$"
+)
 
 # 试玩/互动广告可安全轻触以解除卡死的提示词（绝不点下载/安装）
 PLAYABLE_NUDGE_RE = re.compile(r"点击继续|继续试玩|继续观看|点击开始|跳过试玩|跳过互动")
@@ -296,7 +301,14 @@ class StallDetector:
         self.last_cd_ts = now_ts
 
         # 2. 无倒计时：检测黑屏或试玩/WebView 画面长期静止
-        texts = [str(x.get("text", "")).strip() for x in (ocr_items or []) if str(x.get("text", "")).strip()]
+        texts = []
+        for x in (ocr_items or []):
+            if isinstance(x, dict):
+                t = str(x.get("text", "") or "").strip()
+            else:
+                t = str(getattr(x, "text", "") or "").strip()
+            if t:
+                texts.append(t)
         fp = "|".join(texts[:12])
         if fp != self.last_fp:
             self.last_fp = fp

@@ -175,20 +175,45 @@ if (-not $SkipPush) {
     if (Test-Path -LiteralPath (Join-Path $PSScriptRoot "local_config.py")) {
         $filesToPush += "local_config.py"
     }
+    # 本机配置 local_config.py 决定 60 分钟看番开关与 TG 通知；v2 目录没有时从原版模拟器配置目录补齐，仍缺失则直接失败，避免静默跳过看番/不发 TG
+    $localCfg = Join-Path $PSScriptRoot "local_config.py"
+    if (-not (Test-Path -LiteralPath $localCfg)) {
+        $fallbackCfg = "K:\desk\anime-republic-ascript\local_config.py"
+        if (Test-Path -LiteralPath $fallbackCfg) {
+            Copy-Item -LiteralPath $fallbackCfg -Destination $localCfg -Force
+            Write-Log "v2 目录缺少 local_config.py，已从 K:\desk\anime-republic-ascript 复制"
+        }
+    }
+    if (-not (Test-Path -LiteralPath $localCfg)) {
+        Write-Log "ERROR: 缺少 local_config.py（60 分钟看番开关与 TG 通知配置），退出"
+        exit 1
+    }
+    if ($filesToPush -notcontains "local_config.py") { $filesToPush += "local_config.py" }
     foreach ($f in $filesToPush) {
         $localPath = Join-Path $PSScriptRoot $f
-        if (Test-Path -LiteralPath $localPath) {
-            & $adb -s $dev push $localPath "$remoteDir/$f" 2>&1 | Out-Null
-            if ($LASTEXITCODE -ne 0) {
-                Write-Log ("ERROR: 推送文件失败: " + $f)
-                exit 1
-            }
+        if (-not (Test-Path -LiteralPath $localPath)) {
+            Write-Log ("ERROR: 本地文件缺失，无法推送: " + $f)
+            exit 1
         }
+        & $adb -s $dev push $localPath "$remoteDir/$f" 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            Write-Log ("ERROR: 推送文件失败: " + $f)
+            exit 1
+        }
+    }
+    # 推送后核对模拟器上确实存在 local_config.py
+    $remoteCfg = ((& $adb -s $dev shell "ls $remoteDir/local_config.py" 2>&1) -join "").Trim()
+    if ($remoteCfg -notmatch "local_config\.py$" -or $remoteCfg -match "No such") {
+        Write-Log ("ERROR: 模拟器上未找到 " + $remoteDir + "/local_config.py: " + $remoteCfg)
+        exit 1
     }
     # 清理旧 __pycache__ 避免 AScript 加载过期的 .pyc
     & $adb -s $dev shell "rm -rf $remoteDir/__pycache__" 2>&1 | Out-Null
     Write-Log ("已推送 v2 文件到 " + $remoteDir + ": " + ($filesToPush -join ", "))
 }
+
+# 隐藏模拟器窗口到后台托盘（与原版一致，不弹窗打扰）
+Hide-Mumu
 
 if ($PushOnly) {
     Write-Log "PushOnly 模式完成，退出"
@@ -202,6 +227,11 @@ if (-not (Test-AScriptReady)) {
     exit 1
 }
 Write-Log "AScript HTTP 服务已就绪"
+
+# 3.5 兜底：触发前先强制停止目标 App，避免前一天异常中断残留的隔夜进程/缓存页面（与原版一致）
+& $adb -s $dev shell am force-stop $AppPackage 2>&1 | Out-Null
+Write-Log "已强制停止动漫共和国（冷启动，避免隔夜缓存页面）"
+Start-Sleep -Seconds 1
 
 # 4. 触发 v2 脚本运行
 $minStartTs = (Get-Date).AddSeconds(-15).ToString("yyyy-MM-dd HH:mm:ss")
@@ -230,6 +260,7 @@ for ($attempt = 1; $attempt -le 4; $attempt++) {
 
 if (-not $triggered) {
     Write-Log "ERROR: 多次触发均失败，退出"
+    Hide-Mumu
     exit 1
 }
 

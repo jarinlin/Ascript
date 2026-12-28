@@ -1454,7 +1454,7 @@ def watch_reward_ad(tag="广告"):
 
         # 4a3. 应用内广告下载/安装确认弹窗安全取消（绝不误点安装）
         if ocr_match(items, compat.DOWNLOAD_CONFIRM_CONTEXT_RE.pattern):
-            dl_cancel = ocr_match(items, compat.DOWNLOAD_CONFIRM_CANCEL_RE.pattern)
+            dl_cancel = ocr_match(items, compat.DOWNLOAD_CONFIRM_CANCEL_IN_AD_RE.pattern)
             if dl_cancel:
                 log("广告内识别到下载/安装确认弹窗，取消 [{}]".format(dl_cancel.get("text", "")), "RECOVER")
                 click_ocr(dl_cancel, "广告内取消下载")
@@ -1472,7 +1472,7 @@ def watch_reward_ad(tag="广告"):
             if cancel_priv:
                 log("OCR 识别到提前领奖遮罩弹窗，点击「{}」关闭遮罩并恢复正常倒计时".format(cancel_priv.get("text", "")))
                 click_ocr(cancel_priv, "OCR-取消提前领奖弹窗")
-                last_cd_change_ts = time.time()
+                stall_detector.reset(time.time())
                 sleep_s(2.0)
                 continue
 
@@ -1626,19 +1626,11 @@ def watch_reward_ad(tag="广告"):
                     click_ocr(nudge, "试玩卡死轻触恢复")
                     sleep_s(2.2)
                     continue
-                if getattr(cfg, "ENABLE_CORNER_ICON_CLOSE", True):
-                    icon_cands = compat.find_corner_icon_close_candidates(_all_nodes(), SCREEN_W, SCREEN_H)
-                    if icon_cands:
-                        _, icon_b, corner_tag = icon_cands[0]
-                        human_click_bounds(icon_b, label="卡死纯图标关闭-" + corner_tag)
-                        STATS["icon_closes"] += 1
-                        sleep_s(2.2)
-                        continue
-                if stall_kind == "black_screen" and (now_ts - start_ts) >= 20:
-                    log("黑屏广告持续无文字，尝试返回键脱离", "RECOVER")
-                    press_back()
-                    sleep_s(2.0)
-                    continue
+                # 走到这里说明奖励尚未达成（已达成时上面的关闭流程会 continue）。
+                # 正常播放中的视频广告经常长时间没有文字或文字不变，OCR 指纹静止并不等于卡死；
+                # 此时点角落图标或按返回键会提前关闭/退出广告导致拿不到奖励，因此只记录、不点击，
+                # 交给后面的 35s/45s 超时兜底与 95s 总超时处理。
+                log("奖励尚未达成，静止/黑屏画面不做关闭或返回操作，继续等待", "RECOVER")
 
         # 4f. 超时兜底：仅当超过 45 秒，或超过 35 秒且顶栏已无倒计时数字时，才尝试点击顶栏跳过/关闭
         elapsed_play = time.time() - start_ts
@@ -2359,6 +2351,26 @@ def _svip_cards_all_claimed():
     return claimed >= 3
 
 
+def _coin_row_progress():
+    """读取「看广告领金币」同一行的进度 (n/3)，返回 n；读不到返回 None（不拿其它任务的 x/3 比较）"""
+    title = find_node_text("^看广告领金币$") or find_node_text("看广告领金币")
+    tp = node_center(title) if title else None
+    if not tp:
+        return None
+    tol = max(65, ry(0.06))
+    best = None
+    for n in find_all_nodes_text(r"\(?\s*\d+\s*/\s*3\s*\)?"):
+        p = node_center(n)
+        if not p or abs(p[1] - tp[1]) >= tol:
+            continue
+        m = re.search(r"(\d+)\s*/\s*3", str(getattr(n, "text", "") or ""))
+        if m:
+            val = int(m.group(1))
+            if best is None or p[0] < best[0]:
+                best = (p[0], val)
+    return best[1] if best else None
+
+
 def _coin_row_done():
     """「看广告领金币」同一行显示 (3/3) 或右侧为「已完成」/「已领取」"""
     title = find_node_text("^看广告领金币$") or find_node_text("看广告领金币")
@@ -2462,16 +2474,22 @@ def do_coin_ads():
                     STATS["coin_done"] = True
                     return
 
-        before_coin_txt = [str(getattr(n, "text", "")) for n in find_all_nodes_text(r"\(\d+/3\)")]
+        before_coin_prog = _coin_row_progress()
         click_node(btn, "看广告领金币-去观看(第{}轮)".format(round_idx))
         ad_ok = watch_reward_ad("金币广告 #{}".format(round_idx))
         if ad_ok:
             STATS["coin_ads_watched"] += 1
         else:
             sleep_s(1.2)
-            after_coin_txt = [str(getattr(n, "text", "")) for n in find_all_nodes_text(r"\(\d+/3\)")]
-            if after_coin_txt != before_coin_txt or _coin_row_done():
-                log("金币插屏广告关闭后进度已变化 ({} -> {})，计入本轮完成".format(before_coin_txt, after_coin_txt), "COMPAT")
+            ensure_task_center()
+            after_coin_prog = _coin_row_progress()
+            progressed = (
+                before_coin_prog is not None
+                and after_coin_prog is not None
+                and after_coin_prog > before_coin_prog
+            )
+            if progressed or (before_coin_prog is not None and before_coin_prog < 3 and _coin_row_done()):
+                log("金币插屏广告关闭后进度已推进 ({} -> {})，计入本轮完成".format(before_coin_prog, after_coin_prog), "COMPAT")
                 STATS["coin_ads_watched"] += 1
                 STATS["interstitial_counted"] += 1
         if getattr(cfg, "ENABLE_HUMANIZE", True) and hz.should_do_micro_browse(getattr(cfg, "MICRO_BROWSE_PROB", 0.22)):

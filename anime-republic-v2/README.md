@@ -1,6 +1,6 @@
 # 动漫共和国 每日任务自动化脚本 v2（防检测与兼容增强版）
 
-> 独立开发目录：`anime-republic-v2/`（完全不影响原版 `anime-republic/` 与既有 Windows 定时任务 `AnimeRepublicDailyEmu`）。
+> 独立开发目录：anime-republic-v2/（不修改原版 anime-republic/）。Windows 定时任务 AnimeRepublicDailyEmu 已于 2026-12-28 切换为执行本目录的 run_daily_emu_v2.ps1，每天 04:00 触发。
 > 适用设备：Android（兼容 `720×1280` MuMu 12 模拟器与 `1220×2712` 真机），基于 AScript 4.x 内置 Python 运行时（零第三方依赖）。
 
 ## 一、原版审计发现的自动化特征与兼容缺口
@@ -52,3 +52,14 @@ powershell -ExecutionPolicy Bypass -File .\run_daily_emu_v2.ps1 -PushOnly
 # 本地单元测试（Mock AScript API）
 python -m unittest discover -s tests -v
 ```
+
+
+## 五、2026-12-28 全局审计修复
+
+- **缺少本机配置（严重）**：模拟器 v2 目录没有 local_config.py，导致 60 分钟看番被跳过、TG 汇总不会发送（11:11 实测日志已证实）。已把 K:\desk\anime-republic-ascript\local_config.py 复制到 v2 目录（已被 .gitignore 忽略，不入库）；run_daily_emu_v2.ps1 每次推送都会带上它，缺失时先从上述目录补齐，仍缺失或模拟器上核对不到则报错退出。
+- **启动脚本回归**：补回原版的触发前 am force-stop 动漫共和国（冷启动，避免隔夜残留页面）、触发前隐藏 MuMu 窗口、触发失败退出前隐藏窗口。
+- **奖励前静止/黑屏误恢复**：无倒计时且 OCR 长时间无文字或不变时，原逻辑会点角落图标或按返回键，正常播放但无文字的广告可能被提前关闭。现在奖励未达成时只记录日志，交给 35s/45s 超时兜底。
+- **广告内下载确认误点「关闭」**：广告页内取消下载只匹配明确的取消类文字（DOWNLOAD_CONFIRM_CANCEL_IN_AD_RE），不再把广告自身的「关闭」当取消。
+- **金币插屏计次统计**：原先比较全屏所有 (x/3) 文本，其它任务或文本消失也会被当成进度变化。改为只读「看广告领金币」同一行的进度，且只有数值增加才计入。
+- 清理提前领奖弹窗分支里遗留的 last_cd_change_ts 赋值，改为 stall_detector.reset()。
+- 新增单元测试：StallDetector 非 dict OCR 项、广告内取消正则、奖励前不关闭、启动脚本检查、模拟广告循环（黑屏、奖励后图标关闭、安装器/浏览器误跳转）、金币行进度读取。

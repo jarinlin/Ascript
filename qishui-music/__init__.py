@@ -8,6 +8,7 @@
   3. 监测右上角"免"字按钮，点击进入广告
   4. 等待广告倒计时结束
   5. 领取奖励
+  6. 获得30天畅听或达到明确上限后，关闭汽水音乐并结束脚本
 
 技术栈：
   - OCR 文字识别（优先）：ascript.ios.screen.Ocr
@@ -16,11 +17,13 @@
   - 应用管理          ：ascript.ios.system
 """
 
+import re
 import time
 import traceback
+import unicodedata
 
 # ============== 基础模块导入 ==============
-from ascript.ios import action  # type: ignore
+from ascript.ios import action, system  # type: ignore
 from ascript.ios.system import R, app_start, screen_size, notify  # type: ignore
 from ascript.ios.screen import Ocr, FindImages  # type: ignore
 from ascript.ios import node # type: ignore
@@ -34,8 +37,8 @@ APP_NAME = "汽水音乐"
 APP_BUNDLE_ID = "com.soda.music"
 
 # 主循环控制
-MAX_LOOP_COUNT = 50         # 最大循环次数（防止无限跑）
-LOOP_INTERVAL = 3           # 每次主循环间隔（秒）
+MAX_IDLE_ROUNDS = 10        # 连续多少轮没领到奖励后结束脚本
+COMPLETION_CHECK_INTERVAL = 2.0  # 轮询完成状态的间隔（秒）；每次点击前必定复查
 
 # OCR 默认引擎（iOS 推荐 vision 或 paddle）
 OCR_ENGINE = "vision"       # "vision"(iOS16+原生) / "paddle" / "mlkit"
@@ -57,18 +60,237 @@ def log(msg: str):
     print(f"[{ts}] {msg}")
 
 
+class _TaskCompleted(BaseException):
+    """控制流信号：穿过各阶段的异常处理，统一结束任务。不要当作普通错误吞掉。"""
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+_success_count = 0
+_pending_reward = False
+_completed_exit = False
+_last_completion_check = 0.0
+_last_completion_error = 0.0
+
+_AWARD = r"(?:恭喜(?:已)?获得|成功获得|已获得|获得)"
+_REWARD_30 = r"30天(?:免费)?畅听(?:时长|权益|权限)?"
+_LIMIT_TEXT = (
+    r"(?:(?:今日|今天|当日)?(?:的)?(?:免费)?(?:畅听|听歌)(?:时长|时间|权益|额度)?"
+    r"(?:已|已经)(?:达到|到达|达)(?:到)?(?:上限|最大值|30天(?:上限)?))"
+    r"|(?:(?:今日|今天|当日)(?:的)?(?:观看|看)?广告(?:奖励|次数|领取次数)?"
+    r"(?:已|已经)(?:达到|达)上限)"
+    r"|(?:(?:今日|今天|当日)(?:的)?(?:免费)?(?:畅听|听歌)(?:时长|时间|额度)"
+    r"(?:已|已经)?(?:用完|耗尽|领完))"
+)
+
+
+def _normalize_ocr(text):
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(text or ""))).strip("!！。~…")
+
+
+def _possible_prefix(text):
+    """判断文字是否可能是完成提示被 OCR 拆开后的前半部分。"""
+    phrases = [
+        "恭喜获得30天免费畅听时长", "恭喜已获得30天畅听", "成功获得30天畅听",
+        "已获得30天畅听", "获得30天免费畅听",
+    ]
+    # 奖励文字中间可省略「免费」，分别列出。
+    for prefix in ("恭喜获得", "恭喜已获得", "成功获得", "已获得", "获得"):
+        for free in ("", "免费"):
+            for suffix in ("", "时长", "权益", "权限"):
+                phrases.append(prefix + "30天" + free + "畅听" + suffix)
+    if any(phrase.startswith(text) and phrase != text for phrase in phrases):
+        return True
+    return bool(re.match(r"(?:今日|今天|当日|免费畅听|免费听歌|畅听|听歌)", text)) and len(text) < 24
+
+
+def match_completion(results, w, h):
+    """从同一次 OCR 中识别已完成状态；普通奖励、宣传文案和右上角「30天」不算完成。"""
+    items = []
+    for r in results or []:
+        if not isinstance(r, dict):
+            continue
+        text = _normalize_ocr(r.get("text", ""))
+        try:
+            x = float(r.get("center_x", 0) or 0)
+            y = float(r.get("center_y", 0) or 0)
+            confidence = float(r.get("confidence", 1) or 0)
+        except (TypeError, ValueError):
+            continue
+        # 忽略顶部通知区域及低置信度文字
+        if not text or confidence < 0.5 or y < h * 0.15 or y > h or x < 0 or x > w:
+            continue
+        items.append({"text": text, "x": x, "y": y})
+    items.sort(key=lambda it: (it["y"], it["x"]))
+
+    def follows(a, b):
+        dy = b["y"] - a["y"]
+        if abs(dy) <= h * 0.018:
+            return b["x"] > a["x"] and b["x"] - a["x"] <= w * 0.70
+        return 0 < dy <= h * 0.16 and abs(b["x"] - a["x"]) <= w * 0.60
+
+    def is_promotional_context(first, last):
+        for it in items:
+            if it is first or it is last:
+                continue
+            dy = first["y"] - it["y"]
+            if 0 < dy <= h * 0.075 and abs(first["x"] - it["x"]) <= w * 0.40:
+                if re.search(r"(?:再看|再观看|观看广告即可|看广告即可|即可|最高可|最多可|有机会|开通.*可)", it["text"]):
+                    return True
+        return False
+
+    # 只组合连续、相邻的 OCR 文字。先把同一水平行的碎片按从左到右合并，
+    # 再与正下方相邻行组合，避免无关页面导致组合数量爆炸。
+    lines = []
+    for it in items:
+        if lines and abs(it["y"] - lines[-1][0]["y"]) <= h * 0.018:
+            lines[-1].append(it)
+        else:
+            lines.append([it])
+    for line in lines:
+        line.sort(key=lambda it: it["x"])
+
+    row_groups = []
+    for line in lines:
+        groups = []
+        for start in range(len(line)):
+            for length in range(1, min(4, len(line) - start) + 1):
+                chain = line[start:start + length]
+                if all(follows(x, y) for x, y in zip(chain, chain[1:])):
+                    groups.append(chain)
+        row_groups.append(groups)
+
+    candidates = []
+    for i, groups in enumerate(row_groups):
+        for group in groups:
+            candidates.append(group)
+            # 合并后续最多两行；仅在当前内容可能是完成提示的开头时继续。
+            stack = [(i, group)]
+            while stack:
+                row, chain = stack.pop()
+                if row + 1 >= len(row_groups) or row - i >= 2 or len(chain) >= 4:
+                    continue
+                text = "".join(it["text"] for it in chain)
+                if not _possible_prefix(text):
+                    continue
+                for nxt in row_groups[row + 1]:
+                    if len(chain) + len(nxt) <= 4 and follows(chain[-1], nxt[0]):
+                        combined = chain + nxt
+                        candidates.append(combined)
+                        stack.append((row + 1, combined))
+
+    for chain in candidates:
+        texts = [it["text"] for it in chain]
+        combined = "".join(texts)
+        if re.fullmatch(_AWARD + _REWARD_30, combined):
+            if not is_promotional_context(chain[0], chain[-1]):
+                return "30天畅听: " + " / ".join(texts)
+        if re.fullmatch(
+            "(?:" + _LIMIT_TEXT + r")(?:[,，;；]?(?:请)?(?:明天|明日)(?:再来|再试|继续)(?:吧)?)?",
+            combined,
+        ):
+            return "已达领取上限: " + combined
+
+    # 兜底：未识别到「恭喜获得」时，必须同时看到30天奖励、权益截止时间和弹窗底部特征。
+    for reward in items:
+        if not re.fullmatch(_REWARD_30, reward["text"]):
+            continue
+        expiry = any(
+            re.match(r"^权益截止\d{4}年", it["text"])
+            and 0 < it["y"] - reward["y"] <= h * 0.14
+            for it in items
+        )
+        footer = any(
+            (it["text"] == "提醒我每天来" or re.fullmatch(r"\d+(?:\.\d+)?元开会员", it["text"]))
+            and 0 < it["y"] - reward["y"] <= h * 0.25
+            for it in items
+        )
+        if expiry and footer and not is_promotional_context(reward, reward):
+            # 上方若有明确的其他奖励/宣传说明，不使用兜底判断
+            above = [
+                it["text"] for it in items
+                if 0 < reward["y"] - it["y"] <= h * 0.14
+                and abs(reward["x"] - it["x"]) <= w * 0.40
+            ]
+            if any(re.search(r"获得|开通会员|可领|看广告|观看广告", t) for t in above):
+                continue
+            return "30天畅听: " + reward["text"] + " / 权益截止"
+    return None
+
+
+def check_completion(force=False):
+    """检测完成后立即跳出当前阶段，统一关闭 App 并结束脚本。"""
+    global _last_completion_check, _last_completion_error
+    now = time.time()
+    if not force and _last_completion_check and now - _last_completion_check < COMPLETION_CHECK_INTERVAL:
+        return
+    w, h = screen_size() or (1170, 2532)
+    rect = [0, int(h * 0.15), w, h]
+    reason = None
+    try:
+        try:
+            results = Ocr.paddleocr(rect=rect)
+        except Exception as e:
+            log(f"  [完成检测] paddleocr 异常，改用 vision: {e}")
+            results = Ocr.vision(rect=rect)
+        if not results:
+            results = Ocr.vision(rect=rect)
+        reason = match_completion(results if isinstance(results, list) else [], w, h)
+    except Exception as e:
+        if time.time() - _last_completion_error > 10:
+            log(f"  [完成检测] 识别失败，稍后重试: {e}")
+            _last_completion_error = time.time()
+    finally:
+        _last_completion_check = time.time()
+    if reason:
+        raise _TaskCompleted(reason)
+
+
+def close_qishui_app() -> bool:
+    """按 Bundle ID 终止汽水音乐；无法终止时尝试返回桌面。"""
+    bundle_id = APP_BUNDLE_ID or "com.soda.music"
+    for attempt in range(1, 3):
+        try:
+            stopped = system.app_stop(bundle_id=bundle_id)
+            time.sleep(0.8)
+            current = None
+            try:
+                current = system.app_current()
+            except Exception:
+                pass
+            foreground = getattr(current, "bundle_id", None)
+            if stopped and foreground != bundle_id:
+                log(f"  已退出汽水音乐 ({bundle_id})")
+                return True
+            log(f"  退出汽水音乐未确认成功（第 {attempt}/2 次），前台应用: {foreground}")
+        except Exception as e:
+            log(f"  退出汽水音乐异常（第 {attempt}/2 次）: {e}")
+    try:
+        current = system.app_current()
+        if getattr(current, "bundle_id", None) == bundle_id:
+            action.home()
+            log("  汽水音乐仍在前台，已返回手机桌面")
+    except Exception as e:
+        log(f"  返回桌面失败: {e}")
+    return False
+
+
 def safe_click(x: int, y: int, desc: str = "", verify=None):
     """
     安全点击：带日志 + 异常捕获 + 点击前遮挡检查（2026-12-24）
     verify: 可选复查函数 verify(x, y)->bool，确认目标仍在原位
     说明：如果后续切换 HID 通道，只需修改此函数内部实现
     """
+    global _last_completion_check
     try:
+        check_completion(force=True)
         if not _guard_busy and not ensure_clickable(x, y, desc, verify):
             return False
         log(f"点击 [{desc}] -> ({x}, {y})")
         action.click(x, y)
         time.sleep(0.8)  # 点击后等待界面响应
+        _last_completion_check = 0.0
         return True
     except Exception as e:
         log(f"点击失败 [{desc}]: {e}")
@@ -202,7 +424,7 @@ def _target_text_present(pattern, x, y, tol_ratio=0.06):
                         return True
     except Exception as e:
         log(f"  [遮挡检查] OCR 复查异常: {e}")
-        return True  # OCR 异常时不阻塞
+        return False  # 无法确认目标时不点击
     return False
 
 
@@ -219,7 +441,7 @@ def _target_image_present(template_name, rect, x, y, confidence=0.75):
         return abs(cx - x) <= tol and abs(cy - y) <= tol
     except Exception as e:
         log(f"  [遮挡检查] 找图复查异常: {e}")
-        return True
+        return False
 
 
 def ensure_clickable(x, y, desc="", verify=None, wait=OCCLUSION_WAIT) -> bool:
@@ -246,6 +468,7 @@ def ensure_clickable(x, y, desc="", verify=None, wait=OCCLUSION_WAIT) -> bool:
         if not blocked:
             if logged:
                 log(f"  [遮挡检查] [{desc}] 遮挡已消失，继续点击")
+                check_completion(force=True)
             return True
         if not logged:
             log(f"  ⏸ [{desc}] 点击前检查：{reason}，暂不点击，等待消失...")
@@ -263,15 +486,6 @@ def ensure_clickable(x, y, desc="", verify=None, wait=OCCLUSION_WAIT) -> bool:
             finally:
                 _guard_busy = False
         time.sleep(1.0)
-
-
-def click_center():
-    """点击屏幕中心（用于关闭弹窗的兜底策略）"""
-    w, h = screen_size() or (0, 0)
-    if w > 0 and h > 0:
-        safe_click(w // 2, h // 2, "屏幕中心")
-    else:
-        safe_click(200, 400, "默认中心")
 
 
 def init_regions():
@@ -368,6 +582,7 @@ def skip_splash_ad(timeout=5) -> bool:
     scan_count = 0
 
     while time.time() < deadline:
+        check_completion()
         scan_count += 1
         try:
             # 核心：paddleocr 精准匹配「跳过」文字
@@ -378,6 +593,8 @@ def skip_splash_ad(timeout=5) -> bool:
                     cy = item.get("center_y", 0)
                     if cx > 0 and cy > 0:
                         text = item.get("text", "")
+                        if not re.fullmatch(r"(?:\d+[sS秒]?)?跳过(?:广告)?(?:\d+[sS秒]?)?", _normalize_ocr(text).strip("|>›»<×")):
+                            continue
                         conf = item.get("confidence", 0)
                         log(f"  [扫描#{scan_count} paddleocr 命中] '{text}' 置信度={conf:.2f} ({cx},{cy})")
                         if safe_click(cx, cy, "'跳过'(开屏)",
@@ -485,6 +702,7 @@ def close_membership_popup() -> bool:
     """
     from ascript.ios.system import screen_size as _ss  # type: ignore
     w, h = _ss() or (1080, 1920)
+    check_completion()
     # 用户实测 [56,2435,1223,2676] @ 1284x2778
     # 约为 x:4.4%~95.3%, y:87.7%~96.3%，按屏幕比例动态计算
     bottom_rect = [int(w * 0.044), int(h * 0.877), int(w * 0.953), int(h * 0.963)]
@@ -494,12 +712,9 @@ def close_membership_popup() -> bool:
             item = results[0]
             log(f"  [续费会员弹窗] 检测到底部 '{item.get('text','')}'，点击弹窗外部关闭")
             # 点击弹窗上方遮罩区域（y:30% 处，弹窗在 y:87% 以下）
-            try:
-                action.click(int(w * 0.5), int(h * 0.30))
-            except Exception as e:
-                log(f"  点击关闭异常: {e}")
+            clicked = safe_click(int(w * 0.5), int(h * 0.30), "续费会员弹窗外部遮罩")
             time.sleep(1.2)
-            return True
+            return clicked
     except Exception as e:
         log(f"  续费会员弹窗检测异常: {e}")
     # 2026-12-24 新增：启动后可能弹出「恭喜获得 30天畅听」底部弹窗（含"8元开会员"/"提醒我每天来"），
@@ -519,6 +734,7 @@ def close_congrats_popup() -> bool:
     from ascript.ios.system import screen_size as _ss  # type: ignore
     import os as _os
     w, h = _ss() or (1080, 1920)
+    check_completion(force=True)
     lower_rect = [0, int(h * 0.45), w, h]
     hit = paddle_find_first(r"提醒我每天来", lower_rect)
     if not hit:
@@ -540,15 +756,15 @@ def close_congrats_popup() -> bool:
                 cy = res.get("center_y", 0)
                 if cx > 0 and cy > 0:
                     log(f"  [恭喜获得弹窗] 模板匹配到 × (置信度={res.get('confidence',0):.2f})")
-                    safe_click(cx, cy, "恭喜获得弹窗 × (模板)")
+                    clicked = safe_click(cx, cy, "恭喜获得弹窗 × (模板)")
                     time.sleep(1.2)
-                    return True
+                    return clicked
             log("  [恭喜获得弹窗] 模板未匹配到 ×，改用比例坐标")
     except Exception as e:
         log(f"  [恭喜获得弹窗] 模板匹配异常: {e}，改用比例坐标")
-    safe_click(int(w * 0.892), int(h * 0.619), "恭喜获得弹窗 × (比例坐标)")
+    clicked = safe_click(int(w * 0.892), int(h * 0.619), "恭喜获得弹窗 × (比例坐标)")
     time.sleep(1.2)
-    return True
+    return clicked
 
 
 def close_member_sheet() -> bool:
@@ -575,15 +791,15 @@ def close_member_sheet() -> bool:
                 cy = res.get("center_y", 0)
                 if cx > 0 and cy > 0:
                     log(f"  [会员购买弹窗] 模板匹配到 × (置信度={res.get('confidence',0):.2f})")
-                    safe_click(cx, cy, "会员购买弹窗 × (模板)")
+                    clicked = safe_click(cx, cy, "会员购买弹窗 × (模板)")
                     time.sleep(1.2)
-                    return True
+                    return clicked
             log("  [会员购买弹窗] 模板未匹配到 ×，改用比例坐标")
     except Exception as e:
         log(f"  [会员购买弹窗] 模板匹配异常: {e}，改用比例坐标")
-    safe_click(int(w * 0.895), int(h * 0.335), "会员购买弹窗 × (比例坐标)")
+    clicked = safe_click(int(w * 0.895), int(h * 0.335), "会员购买弹窗 × (比例坐标)")
     time.sleep(1.2)
-    return True
+    return clicked
 
 
 # 兼容旧调用名
@@ -693,6 +909,7 @@ def wait_for_mian_button(timeout=60, allow_mian=True) -> bool:
 
     while True:
         check_count += 1
+        check_completion()
 
         # ========== 1) 最高优先："立即解锁"/"立即领取"（弹窗进广告按钮） ==========
         unlock_hit = None
@@ -714,9 +931,10 @@ def wait_for_mian_button(timeout=60, allow_mian=True) -> bool:
             text = item.get("text", "")
             conf = item.get("confidence", 0)
             log(f"  [扫描#{check_count} 命中] '{text}' 置信度={conf:.2f} ({cx},{cy}) → 点击进入广告")
-            safe_click(cx, cy, f"'{text}'按钮")
+            clicked = safe_click(cx, cy, f"'{text}'按钮",
+                                 verify=lambda vx, vy: _target_text_present(r"立即(解锁|领取)", vx, vy))
             time.sleep(1.5)
-            return True
+            return clicked
 
         # ========== 2) 只有 allow_mian=True 时才搜"免"字按钮 ==========
         if allow_mian:
@@ -839,6 +1057,7 @@ def enter_first_ad(max_attempts=4) -> bool:
     log("=" * 50)
     log("阶段三B：自动进入第一个广告（免字 / 立即解锁 / 立即领取）")
     for attempt in range(1, max_attempts + 1):
+        check_completion(force=True)
         state = _top_right_ad_state()
         if state == "in_ad":
             log(f"  ✅ 已在广告界面（第 {attempt} 轮检查），无需再点入口")
@@ -967,6 +1186,7 @@ def wait_ad_countdown(timeout=30) -> bool:
 
     while time.time() < deadline:
         checks += 1
+        check_completion()
 
         # ========== 1) 最高优先：检测"领取成功"是否出现 ==========
         # （视频广告倒计时结束，或 直播间关闭后 都会出现）
@@ -1038,13 +1258,20 @@ def wait_ad_countdown(timeout=30) -> bool:
             if not close_clicked:
                 try:
                     log(f"  使用 Selector 控件搜索兜底（label='关闭'）...")
-                    node = Selector().label("关闭").find()
+                    nodes = Selector().label("关闭").find_all() or []
+                    node = None
+                    for candidate in nodes:
+                        rect = candidate.rect
+                        nx, ny = rect.center.x, rect.center.y
+                        # 只点直播间右上角关闭区域内的控件，其他关闭按钮一律不理睬
+                        if (rect_close_btn[0] <= nx <= rect_close_btn[2]
+                                and rect_close_btn[1] <= ny <= rect_close_btn[3]):
+                            node = candidate
+                            break
                     if node:
-                        # 关闭按钮坐标固定（用户实测 [1206,194,1253,239]），直接点击中心点，无需 frame 计算
-                        cx = (1206 + 1253) // 2
-                        cy = (194 + 239) // 2
-                        log(f"  Selector 命中'关闭'控件 → 点击固定坐标 ({cx},{cy})")
-                        if not safe_click(cx, cy, "关闭按钮(Selector,固定坐标)"):
+                        cx, cy = int(node.rect.center.x), int(node.rect.center.y)
+                        log(f"  Selector 命中直播间'关闭'控件 → ({cx},{cy})")
+                        if not safe_click(cx, cy, "关闭按钮(Selector)"):
                             continue
                         time.sleep(1.5)
                         log(f"  已点击关闭按钮（Selector），继续等待'领取成功'出现...")
@@ -1094,6 +1321,7 @@ def claim_reward() -> int:
 
     返回值：1=两步都成功，已进入下一轮广告；0=超时失败
     """
+    global _success_count, _pending_reward
     log("阶段五：领取奖励（确定两步：点领取成功 → 点领取奖励 → 进入下一轮广告）")
     from ascript.ios.system import screen_size as _ss  # type: ignore
     w, h = _ss() or (1080, 1920)
@@ -1109,6 +1337,7 @@ def claim_reward() -> int:
     checks1 = 0
     while time.time() < deadline1:
         checks1 += 1
+        check_completion()
         hit_claim = paddle_find_first(r"领取成功", rect_claim_top, "领取成功(右上角)")
         if hit_claim:
             break
@@ -1129,6 +1358,9 @@ def claim_reward() -> int:
             log("  [失败] '领取成功'仍被遮挡，本轮放弃")
             return 0
 
+    # 若第一步领取后直接出现30天弹窗，本次奖励仍计入总数。
+    _pending_reward = True
+
     # ========== 第二步：点完"领取成功"，肯定会弹"领取奖励"对话框，等它出现并点击 ==========
     log("  [步骤 2/2] 等待中间弹窗出现'领取奖励'按钮...")
     time.sleep(0.6)  # 弹窗动画留一点时间（不要上来就找，大概率第一帧还没画出来）
@@ -1137,6 +1369,7 @@ def claim_reward() -> int:
     checks2 = 0
     while time.time() < deadline2:
         checks2 += 1
+        check_completion()
         hit_reward = paddle_find_first(r"领取奖励", rect_reward_btn, "领取奖励(弹窗)")
         if hit_reward:
             break
@@ -1147,8 +1380,17 @@ def claim_reward() -> int:
     cx2 = hit_reward["center_x"]
     cy2 = hit_reward["center_y"]
     log(f"  [命中] '领取奖励' @ ({cx2:.1f},{cy2:.1f}) 置信度={hit_reward.get('confidence',0):.2f} → 点击（进入下一轮广告）")
-    safe_click(cx2, cy2, "'领取奖励'(弹窗)")
+    clicked = safe_click(cx2, cy2, "'领取奖励'(弹窗)",
+                         verify=lambda vx, vy: _target_text_present(r"领取奖励", vx, vy))
+    if not clicked:
+        check_completion(force=True)
+        _pending_reward = False
+        log("  [失败] '领取奖励'点击未成功，本轮不计入成功次数")
+        return 0
+    _pending_reward = False
+    _success_count += 1
     time.sleep(1.5)  # 给 App 跳转新广告一点时间，下一轮 wait_ad_countdown 接着等
+    check_completion(force=True)
 
     log("  [成功] 两步领取完成，自动进入下一轮广告倒计时")
     return 1
@@ -1157,88 +1399,94 @@ def claim_reward() -> int:
 # ============== 主流程 ==============
 
 def run_ad_loop() -> int:
-    """
-    核心无限循环：用户手动进入广告后，脚本负责
-      等广告倒计时结束 → 点"领取成功" → 点"领取奖励" → 自动进入下一轮广告 → 循环
-    每次成功领取计 1 次，累计到 success_count。
-    返回累计成功次数（失败时也返回已拿到的次数）。
-    """
+    """等待广告结束并领取奖励，直到达到上限或连续多轮无奖励。"""
+    global _pending_reward
     log("\n" + "#" * 60)
-    log("🎯 进入核心广告领取循环（无限循环，按 Ctrl+C 或停止项目即可退出）")
+    log("🎯 进入核心广告领取循环（获得30天畅听后自动退出）")
     log("#" * 60)
-    log("   脚本会自动进入第一个广告（点右上角'免'字或'立即解锁'弹窗），并接管后续所有轮次")
-    success_count = 0
     round_idx = 0
-    MAX_IDLE_ROUNDS = 10  # 连续 10 轮没领到，自动退出（可能当天额度用完）
     idle_count = 0
 
     while True:
         round_idx += 1
         log(f"\n---- 第 {round_idx} 轮广告循环 ----")
+        check_completion(force=True)
 
-        # 步骤 1：等广告倒计时结束（30s 超时）
         got_ad = wait_ad_countdown(timeout=30)
-        if not got_ad:
-            idle_count += 1
-            log(f"  第 {round_idx} 轮：等超时，未检测到广告倒计时结束（连续 {idle_count}/{MAX_IDLE_ROUNDS} 轮无广告）")
-            if idle_count >= MAX_IDLE_ROUNDS:
-                log(f"  ⚠️  连续 {MAX_IDLE_ROUNDS} 轮没领到广告，可能当日额度已用完，自动退出循环")
-                break
-            # 2026-12-24 新增：若回到了播放首页（右上角有「免」）或有弹窗挡住，尝试重新自动进入广告
-            try:
-                st = _top_right_ad_state()
-                if st == "mian":
-                    log("  检测到回到播放首页（右上角'免'字），尝试重新自动进入广告")
-                    enter_first_ad(max_attempts=2)
-            except Exception as e:
-                log(f"  重新进入广告异常: {e}")
-            time.sleep(3)
+        claim_res = claim_reward() if got_ad else 0
+        _pending_reward = False
+
+        if claim_res == 1:
+            idle_count = 0
+            log(f"  ✅ 第 {round_idx} 轮领取成功！累计成功次数 = {_success_count}")
+            time.sleep(1)
             continue
 
-        # 步骤 2：两步领取（点领取成功 → 点领取奖励 → 自动进下一轮广告）
-        claim_res = claim_reward()
-        if claim_res == 1:
-            success_count += 1
-            idle_count = 0
-            log(f"  ✅ 第 {round_idx} 轮领取成功！累计成功次数 = {success_count}")
-        else:
-            idle_count += 1
-            log(f"  ⚠️  第 {round_idx} 轮领取失败（连续 {idle_count}/{MAX_IDLE_ROUNDS} 轮领取失败）")
-            if idle_count >= MAX_IDLE_ROUNDS:
-                log(f"  ⚠️  连续 {MAX_IDLE_ROUNDS} 轮领取失败，自动退出循环")
-                break
+        idle_count += 1
+        reason = "领取失败" if got_ad else "未检测到广告倒计时结束"
+        log(f"  第 {round_idx} 轮：{reason}（连续 {idle_count}/{MAX_IDLE_ROUNDS} 轮无广告奖励）")
+        check_completion(force=True)
+        if idle_count >= MAX_IDLE_ROUNDS:
+            log(f"  ⚠️  连续 {MAX_IDLE_ROUNDS} 轮没领到广告奖励，结束脚本")
+            break
 
-        # 每轮结束后短暂休息，避免过快
-        time.sleep(1)
+        try:
+            if _top_right_ad_state() == "mian":
+                log("  检测到回到播放首页（右上角'免'字），尝试重新自动进入广告")
+                enter_first_ad(max_attempts=2)
+        except Exception as e:
+            log(f"  重新进入广告异常: {e}")
+        time.sleep(3)
 
-    return success_count
+    return _success_count
 
 
 def main():
-    """脚本入口主函数 —— 精简版"""
-    log("🎵 汽水音乐自动看广告脚本（精简版）启动")
-    log(f"   核心功能：跳过开屏广告 → 自动进入第一个广告 → 无限循环领奖励")
+    """脚本入口主函数"""
+    global _success_count, _pending_reward, _completed_exit, _last_completion_check
+    _success_count = 0
+    _pending_reward = False
+    _completed_exit = False
+    _last_completion_check = 0.0
+    log("🎵 汽水音乐自动看广告脚本启动")
     try:
-        # 1. 初始化
         init_regions()
         Ocr.set_engine(OCR_ENGINE)
-        # 2. 启动 App
+
+        # 脚本启动时若汽水音乐已在前台且已完成，直接退出，不再重新打开或点击。
+        current = None
+        try:
+            current = system.app_current()
+        except Exception:
+            pass
+        if getattr(current, "bundle_id", None) == (APP_BUNDLE_ID or "com.soda.music"):
+            check_completion(force=True)
+
         if not launch_app():
             log("❌ 无法启动汽水音乐 App，脚本终止")
             return
-        # 3. 跳开屏广告
         skip_splash_ad(timeout=5)
-        # 4. 自动进入第一个广告（2026-12-24 新增，替代手动进入）
+        check_completion(force=True)
         enter_first_ad(max_attempts=4)
-        # 5. 核心循环
         total = run_ad_loop()
-        # 5. 结束
         log("=" * 60)
         log(f"✅ 脚本运行结束，共成功领取 {total} 次奖励")
         try:
             notify(f"汽水音乐精简版完成，成功 {total} 次")
         except Exception:
             pass
+    except _TaskCompleted as done:
+        _completed_exit = True
+        if _pending_reward:
+            _success_count += 1
+        _pending_reward = False
+        log(f"✅ 检测到完成状态（{done.reason}），本次成功领取 {_success_count} 次，准备退出")
+        try:
+            close_qishui_app()
+        except Exception as e:
+            log(f"  关闭汽水音乐失败: {e}")
+    except KeyboardInterrupt:
+        log("脚本已被手动停止")
     except Exception as e:
         log(f"❌ 脚本主流程异常: {e}")
         traceback.print_exc()
@@ -1248,3 +1496,8 @@ def main():
 
 # ============== 入口：AScript 工程约定顶层直接执行 ==============
 main()
+if _completed_exit:
+    try:
+        system.exit()
+    except Exception as e:
+        log(f"结束脚本时出现异常: {e}")

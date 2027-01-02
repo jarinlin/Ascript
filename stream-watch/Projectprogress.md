@@ -50,3 +50,9 @@
 - 删除主播成功后，页面中央弹出「删除成功」，约 1.6 秒后自动消失。
 - `/api/live` 按当前关注名单过滤在播缓存；删除时同步从 `live_cache.json` 去掉该主播。刷新后「当前在播」不再显示已删除用户。
 - 路由器已部署 `/www/stream.html`（MD5 `120568324e45967d8428a01a1fba5dcd`）。改前备份 `/mnt/usb/backups/stream-page-delete-notice-20270102/`。
+
+## 2027-01-02 内网页面连不上：守护进程已停
+
+- 内网页 `http://192.168.1.2/stream.html` 能打开，但 CGI 返回 502。原因是工作电脑上的 watchdog / watcher / API 在 15:24:08 退出后没有再拉起，`18082` 无监听。
+- 已重新启动守护，内网 status / live 恢复。`http://192.168.1.2/stream.html` 可刷新到最新缓存。
+- 计划任务增加每 5 分钟保活触发；守护异常退出时写入 `watchdog.log`。

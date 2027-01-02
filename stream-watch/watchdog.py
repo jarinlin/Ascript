@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import time
+import traceback
 from pathlib import Path
 
 from runtime_lock import acquire as acquire_lock, is_held
@@ -119,6 +120,9 @@ def main():
             api_proc = ensure_child(api_proc, "api_server.py", API_MUTEX)
             write_status(watcher_proc, api_proc)
             time.sleep(CHECK_EVERY)
+    except Exception:
+        log("watchdog crash\n" + traceback.format_exc())
+        raise
     finally:
         stop_child(watcher_proc, "stream_watch.py")
         stop_child(api_proc, "api_server.py")

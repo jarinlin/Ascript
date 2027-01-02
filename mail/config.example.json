@@ -1,0 +1,10 @@
+{
+  "email": "2979509783@qq.com",
+  "host": "0.0.0.0",
+  "port": 8899,
+  "token": "请换成足够长的访问令牌",
+  "page_size": 40,
+  "webhook_url": "https://你的播报服务地址",
+  "webhook_app_id": "app_xxxxxxxx",
+  "webhook_app_key": "注册时返回的 app_key"
+}

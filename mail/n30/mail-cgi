@@ -1,0 +1,160 @@
+#!/bin/sh
+# Mail panel CGI: browser -> N30 Pro -> Singapore mail backend over Tailscale.
+# The access token stays on the router and is never sent to the browser.
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+umask 077
+
+UP="http://100.116.53.50:8900"
+TOKEN_FILE="/etc/n30_mail.token"
+MAX_BODY=23068672
+
+if [ ! -d /mnt/usb/tmp ] || [ ! -w /mnt/usb/tmp ]; then
+  printf 'Status: 503 Service Unavailable\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\n\r\n'
+  printf '{"ok":false,"error":"usb_unavailable"}\n'
+  exit 0
+fi
+
+WORK=$(mktemp -d /mnt/usb/tmp/mail_cgi_XXXXXX) || exit 1
+cleanup() { [ -n "$WORK" ] && rm -rf "$WORK"; }
+trap cleanup EXIT
+trap 'cleanup; exit 129' HUP
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 141' PIPE
+trap 'cleanup; exit 143' TERM
+
+fail() {
+  printf 'Status: %s\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n' "$1"
+  printf '{"ok":false,"error":"%s"}\n' "$2"
+  exit 0
+}
+
+METHOD=$REQUEST_METHOD
+[ -n "$METHOD" ] || METHOD=GET
+case "$METHOD" in
+  GET|POST) ;;
+  *) fail "405 Method Not Allowed" method_not_allowed ;;
+esac
+
+ENDPOINT=""
+FORWARD=""
+SEEN=0
+OLD_IFS=$IFS
+IFS='&'
+set -f
+for kv in $QUERY_STRING; do
+  case "$kv" in
+    endpoint=*)
+      [ "$SEEN" = 0 ] || fail "400 Bad Request" duplicate_endpoint
+      SEEN=1
+      ENDPOINT=${kv#endpoint=}
+      ;;
+    token=*)
+      ;;
+    "")
+      ;;
+    *)
+      if [ -n "$FORWARD" ]; then
+        FORWARD="$FORWARD&$kv"
+      else
+        FORWARD=$kv
+      fi
+      ;;
+  esac
+done
+IFS=$OLD_IFS
+set +f
+
+[ -n "$ENDPOINT" ] || fail "400 Bad Request" missing_endpoint
+case "$ENDPOINT" in
+  *..*) fail "400 Bad Request" invalid_endpoint ;;
+esac
+case "$ENDPOINT" in
+  *[!A-Za-z0-9_./-]*) fail "400 Bad Request" invalid_endpoint ;;
+esac
+case "$ENDPOINT" in
+  list|mails|trash|attach|action|settings|send|speak-test) ;;
+  *) fail "404 Not Found" unknown_endpoint ;;
+esac
+
+if [ "$METHOD" = POST ]; then
+  [ "$HTTP_SEC_FETCH_SITE" != cross-site ] || fail "403 Forbidden" cross_origin_denied
+  if [ -n "$HTTP_ORIGIN" ]; then
+    origin_host=${HTTP_ORIGIN#*://}
+    case "$HTTP_ORIGIN" in
+      http://*|https://*) ;;
+      *) fail "403 Forbidden" cross_origin_denied ;;
+    esac
+    [ "$origin_host" = "$HTTP_HOST" ] || fail "403 Forbidden" cross_origin_denied
+  fi
+  LEN=$CONTENT_LENGTH
+  case "$LEN" in
+    ''|*[!0-9]*) fail "400 Bad Request" invalid_content_length ;;
+  esac
+  [ "$LEN" -le "$MAX_BODY" ] || fail "413 Payload Too Large" body_too_large
+  if [ "$LEN" -gt 0 ]; then
+    head -c "$LEN" > "$WORK/in" || fail "400 Bad Request" incomplete_body
+    GOT=$(wc -c < "$WORK/in" | tr -d ' ')
+    [ "$GOT" = "$LEN" ] || fail "400 Bad Request" incomplete_body
+  else
+    : > "$WORK/in"
+  fi
+fi
+
+[ -r "$TOKEN_FILE" ] || fail "503 Service Unavailable" token_missing
+TOKEN=$(tr -d '\r\n' < "$TOKEN_FILE")
+[ -n "$TOKEN" ] || fail "503 Service Unavailable" token_missing
+printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" > "$WORK/curl.conf"
+chmod 600 "$WORK/curl.conf"
+TOKEN=""
+
+URL="$UP/api/$ENDPOINT"
+[ -z "$FORWARD" ] || URL="$URL?$FORWARD"
+
+if [ "$METHOD" = GET ]; then
+  CODE=$(curl -sS --noproxy '*' -m 95 -K "$WORK/curl.conf" -D "$WORK/headers" -o "$WORK/body" -w '%{http_code}' "$URL" 2>"$WORK/curl.err")
+else
+  CODE=$(curl -sS --noproxy '*' -m 95 -K "$WORK/curl.conf" -D "$WORK/headers" -o "$WORK/body" -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$WORK/in" "$URL" 2>"$WORK/curl.err")
+fi
+RC=$?
+[ "$RC" -eq 0 ] || fail "502 Bad Gateway" upstream_unavailable
+case "$CODE" in
+  [1-5][0-9][0-9]) ;;
+  *) fail "502 Bad Gateway" invalid_upstream_response ;;
+esac
+
+header_value() {
+  awk -v name="$1" '
+    BEGIN { IGNORECASE=1 }
+    {
+      line=$0
+      sub(/\r$/, "", line)
+      key=line
+      sub(/:.*/, "", key)
+      if (tolower(key) == tolower(name)) {
+        sub(/^[^:]*:[ \t]*/, "", line)
+        print line
+      }
+    }
+  ' "$WORK/headers" | tail -n 1 | tr -d '\r'
+}
+
+CT=$(header_value Content-Type)
+CD=$(header_value Content-Disposition)
+[ -n "$CT" ] || CT="application/octet-stream"
+case "$CT" in
+  *'
+'*) CT="application/octet-stream" ;;
+esac
+case "$CD" in
+  *'
+'*) CD="" ;;
+esac
+
+SIZE=$(wc -c < "$WORK/body" | tr -d ' ')
+printf 'Status: %s\r\n' "$CODE"
+printf 'Content-Type: %s\r\n' "$CT"
+[ -z "$CD" ] || printf 'Content-Disposition: %s\r\n' "$CD"
+printf 'Content-Length: %s\r\n' "$SIZE"
+printf 'Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n'
+cat "$WORK/body"
+exit 0

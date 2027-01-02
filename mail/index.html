@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>邮箱</title>
+<link rel="stylesheet" href="/mail-assets/mail.css?v=20270102">
+</head>
+<body>
+<div class="toast" id="toast"></div>
+<div class="window">
+<aside class="side" id="side"></aside>
+<section class="listcol">
+<div class="listhead"><h1 id="boxtitle">收件箱</h1><p id="unreadline"></p></div>
+<div class="banner" id="banner"></div>
+<input class="searchbox mobilesearch" id="qm" placeholder="搜索全部邮件" style="outline:0;font:inherit">
+<div class="mobilenav" id="mobilenav">
+<button class="on" data-m="inbox">收件箱</button>
+<button data-m="sent">已发送</button>
+<button data-m="starred">星标</button>
+<button data-m="junk">垃圾邮件</button>
+<button data-m="deleted">已删除</button>
+<button data-m="settings">设置</button>
+</div>
+<div class="seg" id="seg">
+<button data-f="important">重要</button><button data-f="code">验证码</button>
+<button data-f="unread">未读</button><button class="on" data-f="all">全部</button></div>
+<div class="list" id="list"><div class="group">正在加载邮件…</div></div>
+</section>
+<main class="reading" id="reading"></main>
+</div>
+<dialog id="composer" closedby="any" aria-labelledby="composeTitle">
+<form id="composeForm">
+<h2 id="composeTitle">写邮件</h2>
+<input id="cto" name="to" placeholder="收件人" autocomplete="email">
+<input id="ccc" name="cc" placeholder="抄送" autocomplete="email">
+<input id="csubj" name="subject" placeholder="主题">
+<textarea id="cbody" name="body" placeholder="正文"></textarea>
+<label class="filepick">附件<input id="cfile" type="file" multiple></label>
+<div class="filelist" id="filelist"></div>
+<div class="row"><button class="btn" type="button" id="ccancel">取消</button><button class="btn primary" id="csend" type="submit">发送</button></div>
+</form>
+</dialog>
+<dialog id="settings" closedby="any" aria-labelledby="settingsTitle">
+<form id="settingsForm">
+<h2 id="settingsTitle">设置</h2>
+<p class="hint">首次打开可在这里填写 QQ 邮箱和授权码。授权码加密保存，留空则不修改。</p>
+<input id="semail" name="email" placeholder="QQ 邮箱" autocomplete="email">
+<input id="sauthcode" name="auth_code" placeholder="QQ 邮箱授权码，留空则不修改" type="password" autocomplete="new-password">
+<p class="hint">识别到验证码后，会把播报推到 mispeaker。API 地址填服务根地址或完整 /speak 地址。</p>
+<input id="swurl" name="webhook_url" placeholder="API 地址，例如 https://你的播报服务" autocomplete="off">
+<input id="swid" name="webhook_app_id" placeholder="app_id" autocomplete="off">
+<input id="swkey" name="webhook_app_key" placeholder="app_key" type="password" autocomplete="new-password">
+<p class="hint" id="sauth"></p>
+<div class="row"><button class="btn" type="button" id="stest">测试播报</button><button class="btn" type="button" id="scancel">取消</button><button class="btn primary" id="ssave" type="submit">保存</button></div>
+</form>
+</dialog>
+<script src="/mail-assets/mail.js?v=20270102"></script>
+</body>
+</html>

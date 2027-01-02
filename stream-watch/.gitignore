@@ -1,0 +1,15 @@
+.api_token
+.tg_token
+.tg_chat_id
+.browser_pass.json*
+.browser_ua.txt
+.venv/
+browser_profile*/
+*.log
+*.bak
+*.bak*
+notified_today.json
+live_cache.json
+state.json
+__pycache__/
+*.pyc

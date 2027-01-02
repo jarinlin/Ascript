@@ -89,6 +89,40 @@ PUT /admin/settings
 
 全局开关关闭时，任何应用都不能触发播报。新存储初始化时默认开启。全局和单应用状态均持久保存。
 
+### 查询播报日志
+GET /admin/logs?limit=50&before_id=100&app_id=app_xxxxxxxx&status=spoken
+
+需要管理 API 的 `Authorization: Bearer <MANAGEMENT_TOKEN>`。按日志 ID 从新到旧返回。
+
+- `limit`：可选，1–200，默认 50。
+- `before_id`：可选，正整数，仅返回 ID 小于该值的记录；下一页传入上一页的 `next_before_id`。
+- `app_id`：可选，按应用筛选。
+- `status`：可选，`queued`（排队中）、`spoken`（已成功提交给小米云）、`skipped`（已跳过）、`failed`（失败）。
+- 参数无效或重复时返回 `400`。
+
+```json
+{
+  "ok": true,
+  "logs": [
+    {
+      "id": 99,
+      "queue_id": "q_example",
+      "app_id": "app_xxxxxxxx",
+      "app_name": "路由器服务看门狗",
+      "text": "路由器服务已恢复",
+      "status": "spoken",
+      "error": null,
+      "created_at": "2027-01-02T12:00:00+00:00",
+      "finished_at": "2027-01-02T12:00:02+00:00"
+    }
+  ],
+  "next_before_id": 99,
+  "has_more": true
+}
+```
+
+时间为 UTC ISO 8601。没有更多记录时 `has_more` 为 `false`，`next_before_id` 为 `null`。仅记录通过前置校验并成功入队的请求，最多保留最新 1000 条。N30 Pro 面板通过 `GET /cgi-bin/mispeaker?action=logs` 转发相同的查询参数。
+
 ## 发送播报
 
 ```http

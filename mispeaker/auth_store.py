@@ -71,6 +71,20 @@ class AuthStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_rate_events_app_time
                     ON rate_events(app_id, created_at);
+                CREATE TABLE IF NOT EXISTS speech_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    queue_id TEXT NOT NULL,
+                    app_id TEXT NOT NULL,
+                    app_name TEXT NOT NULL,
+                    text TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    error TEXT,
+                    created_at TEXT NOT NULL,
+                    finished_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_speech_logs_id ON speech_logs(id DESC);
+                CREATE INDEX IF NOT EXISTS idx_speech_logs_app_id ON speech_logs(app_id, id DESC);
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_speech_logs_queue_id ON speech_logs(queue_id);
                 CREATE TABLE IF NOT EXISTS speech_lock (
                     lock_id INTEGER PRIMARY KEY CHECK (lock_id = 1),
                     owner TEXT NOT NULL,
@@ -323,5 +337,103 @@ class AuthStore:
         except BaseException:
             connection.rollback()
             raise
+        finally:
+            connection.close()
+
+    def record_speech_enqueued(
+        self,
+        queue_id: str,
+        app_id: str,
+        app_name: str | None,
+        text: str,
+        created_at: str | None = None,
+    ) -> None:
+        created_at = created_at or datetime.now(timezone.utc).isoformat(timespec="seconds")
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            if not app_name:
+                row = connection.execute("SELECT name FROM apps WHERE app_id = ?", (app_id,)).fetchone()
+                app_name = row["name"] if row is not None else app_id
+            connection.execute(
+                "INSERT INTO speech_logs(queue_id, app_id, app_name, text, status, created_at) "
+                "VALUES(?, ?, ?, ?, 'queued', ?)",
+                (queue_id, app_id, app_name, text, created_at),
+            )
+            connection.execute(
+                "DELETE FROM speech_logs WHERE id <= ("
+                "SELECT id FROM speech_logs ORDER BY id DESC LIMIT 1 OFFSET 1000)"
+            )
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def update_speech_log(
+        self,
+        queue_id: str,
+        status: str,
+        error: str | None = None,
+        finished_at: str | None = None,
+    ) -> None:
+        if status not in {"spoken", "skipped", "failed"}:
+            raise ValueError("invalid final speech log status")
+        finished_at = finished_at or datetime.now(timezone.utc).isoformat(timespec="seconds")
+        short_error = str(error)[:200] if error else None
+        connection = self._connect()
+        try:
+            connection.execute(
+                "UPDATE speech_logs SET status = ?, error = ?, finished_at = ? WHERE queue_id = ?",
+                (status, short_error, finished_at, queue_id),
+            )
+        finally:
+            connection.close()
+
+    def list_speech_logs(
+        self,
+        limit: int = 50,
+        before_id: int | None = None,
+        app_id: str | None = None,
+        status: str | None = None,
+    ) -> tuple[list[dict[str, Any]], int | None, bool]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 200:
+            raise ValueError("invalid_limit")
+        clauses: list[str] = []
+        values: list[Any] = []
+        if before_id is not None:
+            clauses.append("id < ?")
+            values.append(before_id)
+        if app_id is not None:
+            clauses.append("app_id = ?")
+            values.append(app_id)
+        if status is not None:
+            clauses.append("status = ?")
+            values.append(status)
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        connection = self._connect()
+        try:
+            rows = connection.execute(
+                "SELECT id, queue_id, app_id, app_name, text, status, error, created_at, finished_at "
+                "FROM speech_logs" + where + " ORDER BY id DESC LIMIT ?",
+                (*values, limit + 1),
+            ).fetchall()
+        finally:
+            connection.close()
+        has_more = len(rows) > limit
+        logs = [dict(row) for row in rows[:limit]]
+        next_before_id = logs[-1]["id"] if has_more and logs else None
+        return logs, next_before_id, has_more
+
+    def close_interrupted_speech_logs(self) -> None:
+        finished_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        connection = self._connect()
+        try:
+            connection.execute(
+                "UPDATE speech_logs SET status = 'skipped', error = ?, finished_at = ? "
+                "WHERE status = 'queued'",
+                ("服务重启，播报任务已中断", finished_at),
+            )
         finally:
             connection.close()

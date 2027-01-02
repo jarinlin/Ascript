@@ -37,6 +37,7 @@ class SpeechTask:
     queue_id: str
     app_id: str
     text: str
+    log_history: bool = False
 
 
 class SpeechQueue:
@@ -111,17 +112,32 @@ class SpeechQueue:
         suggested = self.gap_base_seconds + max(0, text_length) * self.gap_per_char_seconds
         return min(max(suggested, self.gap_min_seconds), self.gap_max_seconds)
 
-    def enqueue(self, app_id: str, text: str) -> QueueReceipt:
+    def enqueue(
+        self,
+        app_id: str,
+        text: str,
+        *,
+        on_enqueued: Callable[[str], None] | None = None,
+    ) -> QueueReceipt:
         with self._condition:
             if self._stopping:
                 raise QueueStoppingError
             if len(self._pending) >= self.max_queue_size:
                 raise QueueFullError
+            queue_id = "q_" + secrets.token_urlsafe(12)
             task = SpeechTask(
-                queue_id="q_" + secrets.token_urlsafe(12),
+                queue_id=queue_id,
                 app_id=app_id,
                 text=text,
+                log_history=on_enqueued is not None,
             )
+            # Persist history before publishing the task, so a fast consumer
+            # cannot update the final status before the initial row exists.
+            if on_enqueued is not None:
+                try:
+                    on_enqueued(queue_id)
+                except Exception as exc:
+                    self.logger.warning("Speech history write failed for %s (%s)", queue_id, type(exc).__name__)
             self._pending.append(task)
             queue_size = len(self._pending)
             queue_position = queue_size + (1 if self._speaking else 0)
@@ -143,26 +159,43 @@ class SpeechQueue:
             return not self._cancel_wait.is_set()
         return not self._cancel_wait.wait(seconds)
 
-    def _policy_allows_speech(self, task: SpeechTask) -> bool:
+    def _record_result(self, task: SpeechTask, status: str, error: str | None = None) -> None:
+        if not task.log_history:
+            return
+        try:
+            self.store.update_speech_log(task.queue_id, status, error=error)
+        except Exception as exc:
+            self.logger.warning(
+                "Speech history update failed for %s (%s)", task.queue_id, type(exc).__name__
+            )
+
+    def _skip_reason(self, task: SpeechTask) -> str | None:
         policy = self.store.speech_policy(task.app_id)
         if policy is None:
             self.logger.warning("Skipping queue item %s because its app no longer exists", task.queue_id)
-            return False
+            return "应用已不存在，未播报"
         global_enabled, app_enabled = policy
         if not global_enabled or not app_enabled:
             self.logger.info("Skipping queue item %s because speech is disabled", task.queue_id)
-            return False
-        return True
+            if not global_enabled:
+                return "全局播报已关闭，未播报"
+            return "应用已停用，未播报"
+        return None
+
+    def _policy_allows_speech(self, task: SpeechTask) -> bool:
+        return self._skip_reason(task) is None
 
     def _process(self, task: SpeechTask) -> None:
         for attempt in range(2):
-            if not self._policy_allows_speech(task):
+            reason = self._skip_reason(task)
+            if reason is not None:
+                self._record_result(task, "skipped", reason)
                 return
             try:
                 result = self.speak_fn(task.text, self.config)
                 if inspect.isawaitable(result):
                     asyncio.run(result)
-            except Exception:
+            except Exception as exc:
                 if attempt == 0:
                     self.logger.warning(
                         "Speech queue item %s failed; retrying once after %.1f seconds",
@@ -171,9 +204,12 @@ class SpeechQueue:
                     )
                     if self._pause(self.retry_delay_seconds):
                         continue
+                    self._record_result(task, "skipped", "服务停止，未重试播报")
                     return
                 self.logger.exception("Speech queue item %s failed after retry", task.queue_id)
+                self._record_result(task, "failed", f"播报失败，重试后仍未成功（{type(exc).__name__}）")
                 return
+            self._record_result(task, "spoken")
             self._pause(self.gap_seconds(len(task.text)))
             return
 
@@ -190,8 +226,9 @@ class SpeechQueue:
 
             try:
                 self._process(task)
-            except Exception:
+            except Exception as exc:
                 self.logger.exception("Unexpected failure for speech queue item %s", task.queue_id)
+                self._record_result(task, "failed", f"播报处理异常（{type(exc).__name__}）")
             finally:
                 with self._condition:
                     self._speaking = False
@@ -206,10 +243,13 @@ class SpeechQueue:
         self._worker.join(timeout=max(0.0, timeout))
         if self._worker.is_alive():
             with self._condition:
-                abandoned = len(self._pending)
+                abandoned_tasks = list(self._pending)
+                abandoned = len(abandoned_tasks)
                 self._pending.clear()
                 self._cancel_wait.set()
                 self._condition.notify_all()
+            for task in abandoned_tasks:
+                self._record_result(task, "skipped", "服务停止，排队任务未播报")
             self.logger.warning(
                 "Speech queue shutdown timed out; %d pending item(s) abandoned",
                 abandoned,

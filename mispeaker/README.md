@@ -83,6 +83,10 @@ python -m unittest discover -s tests -v
 
 TTS 失败后最多重试一次，默认等 2 秒；成功后按 `clamp(1.5 + 字符数 × 0.22, 2.0, 15.0)` 秒等待，避免立即发送下一条导致上一条被截断。消费者执行每条任务及重试前都会复查全局和单应用开关。队列仅保存在内存，进程重启会丢弃尚未播报的任务。收到 `SIGINT` 或 `SIGTERM` 时，服务最多排空队列 10 秒，超时则清空尚在等待的任务并退出。
 
+## 播报日志
+
+成功入队的播报会记录到 `auth_store.sqlite3` 的 `speech_logs` 表，现有数据库启动时自动建表。初始状态为 `queued`，结束后更新为 `spoken`、`skipped` 或 `failed`，跳过和失败会记录简短原因。只保留最新 1000 条；服务重启时，遗留的 `queued` 记录会标记为 `skipped`。日志写入失败不影响正常播报。可在 `mispeaker.html` 的「播报日志」中查看，或调用 `GET /admin/logs`。功能启用前的播报没有历史记录。
+
 管理端 `GET /admin/settings` 额外返回只读 `queue_size` 和 `speaking`，用于展示等待数量和当前播报状态。
 
 `requirements.txt` 固定直接依赖，部署使用 `requirements.lock` 固定运行及传递依赖。依赖升级前应复查漏洞公告。`.env`、`config.json`、`.mi.token`、`auth_store.sqlite3*` 均为私有文件，已由 `.gitignore` 排除，不要分享或提交。

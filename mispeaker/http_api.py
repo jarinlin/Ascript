@@ -10,7 +10,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from auth_store import AuthStore
 from config import decrypt_password, load_config, load_env_file
@@ -132,12 +132,15 @@ class SpeakHandler(BaseHTTPRequestHandler):
 
     def _do_get(self) -> None:
         route = urlsplit(self.path).path
-        if route not in {"/admin/apps", "/admin/settings"}:
+        if route not in {"/admin/apps", "/admin/settings", "/admin/logs"}:
             self._reply(404, {"ok": False, "error": "not_found"})
             return
         if not self._require_management():
             return
         store: AuthStore = self.server.store  # type: ignore[attr-defined]
+        if route == "/admin/logs":
+            self._handle_logs(store)
+            return
         if route == "/admin/apps":
             self._reply(200, {"ok": True, "apps": store.list_apps()})
             return
@@ -150,6 +153,48 @@ class SpeakHandler(BaseHTTPRequestHandler):
                 "queue_size": speech_queue.queue_size,
                 "speaking": speech_queue.speaking,
             },
+        )
+
+    def _handle_logs(self, store: AuthStore) -> None:
+        query = urlsplit(self.path).query
+        params: dict[str, str] = {}
+        for name, value in parse_qsl(query, keep_blank_values=True):
+            if name not in {"limit", "before_id", "app_id", "status"}:
+                self._reply(400, {"ok": False, "error": "invalid_query"})
+                return
+            if name in params:
+                self._reply(400, {"ok": False, "error": "duplicate_parameter"})
+                return
+            params[name] = value
+
+        limit = 50
+        if "limit" in params:
+            value = params["limit"]
+            if re.fullmatch(r"[0-9]{1,3}", value) is None or not 1 <= int(value) <= 200:
+                self._reply(400, {"ok": False, "error": "invalid_limit"})
+                return
+            limit = int(value)
+        before_id = None
+        if "before_id" in params:
+            value = params["before_id"]
+            if re.fullmatch(r"[1-9][0-9]{0,18}", value) is None or int(value) > 9223372036854775807:
+                self._reply(400, {"ok": False, "error": "invalid_before_id"})
+                return
+            before_id = int(value)
+        app_id = params.get("app_id")
+        if app_id is not None and APP_ID_RE.fullmatch(app_id) is None:
+            self._reply(400, {"ok": False, "error": "invalid_app_id"})
+            return
+        status = params.get("status")
+        if status is not None and status not in {"queued", "spoken", "skipped", "failed"}:
+            self._reply(400, {"ok": False, "error": "invalid_status"})
+            return
+        logs, next_before_id, has_more = store.list_speech_logs(
+            limit=limit, before_id=before_id, app_id=app_id, status=status
+        )
+        self._reply(
+            200,
+            {"ok": True, "logs": logs, "next_before_id": next_before_id, "has_more": has_more},
         )
 
     def do_GET(self) -> None:
@@ -301,7 +346,18 @@ class SpeakHandler(BaseHTTPRequestHandler):
             return
         try:
             speech_queue: SpeechQueue = self.server.speech_queue  # type: ignore[attr-defined]
-            receipt = speech_queue.enqueue(app_id, text)
+            def record_enqueued(queue_id: str) -> None:
+                try:
+                    store.record_speech_enqueued(
+                        queue_id=queue_id,
+                        app_id=app_id,
+                        app_name=app["name"],
+                        text=text,
+                    )
+                except Exception as exc:
+                    print(f"Speech history write failed ({type(exc).__name__})", flush=True)
+
+            receipt = speech_queue.enqueue(app_id, text, on_enqueued=record_enqueued)
         except QueueFullError:
             self._reply(503, {"ok": False, "error": "queue_full"})
             return
@@ -394,6 +450,10 @@ def main() -> None:
         raise SystemExit("config.json port must be between 1 and 65535")
 
     server = BoundedThreadingHTTPServer((host, port), SpeakHandler)
+    try:
+        store.close_interrupted_speech_logs()
+    except Exception as exc:
+        print(f"Speech history recovery failed ({type(exc).__name__})", flush=True)
     speech_queue = SpeechQueue(store, config, speak)
     server.management_token = management_token  # type: ignore[attr-defined]
     server.store = store  # type: ignore[attr-defined]

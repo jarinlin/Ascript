@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """邮箱页：IMAP 拉 QQ 邮箱，本地 HTTP 服务，新邮件 Telegram 提醒。零依赖。"""
-import imaplib, email, json, os, re, sys, threading, time, html, urllib.request, urllib.parse, base64, hashlib, hmac, secrets
+import imaplib, email, json, os, re, sys, threading, time, html, select as socket_select, urllib.request, urllib.parse, base64, hashlib, hmac, secrets
 from collections import OrderedDict
 from email.header import decode_header
 from email.mime.base import MIMEBase
@@ -268,8 +268,104 @@ def fetch_bytes(folder, uid, filename):
                 return part.get_payload(decode=True) or b"", part.get_content_type() or "application/octet-stream"
     raise FileNotFoundError(filename)
 
-def refresh_cache():
-    mails, total, err = fetch_page("INBOX", 0, PAGE_SIZE)
+POLL_INTERVAL = 2
+poll_wakeup = threading.Event()
+_inbox_validity = None
+
+def _load_inbox_message(m, uid):
+    key = ("INBOX", uid)
+    if key in _cache:
+        _cache.move_to_end(key)
+        return _cache[key]
+    typ, raw = m.uid("FETCH", uid, "(FLAGS BODY.PEEK[] INTERNALDATE)")
+    if typ != "OK":
+        return None
+    try:
+        parts = [part for part in (raw or []) if isinstance(part, tuple) and isinstance(part[1], bytes)]
+        if not parts:
+            return None
+        item = parse_mail("INBOX", uid, parse_flags(raw), parts[0][1])
+    except Exception:
+        return None
+    _cache[key] = item
+    _cache.move_to_end(key)
+    while len(_cache) > _CACHE_MAX:
+        _cache.popitem(last=False)
+    return item
+
+def _set_flags(item, flags):
+    item["unread"] = "\\Seen" not in flags.split()
+    item["flagged"] = "\\Flagged" in flags.split()
+
+def refresh_cache(pending=None, deliver=None):
+    """只读取收件箱最新一页，不再每轮获取全部邮件的 UID。"""
+    global _inbox_validity
+    if not AUTH:
+        mails, total, err = [], 0, "未配置授权码"
+    else:
+        loaded = {}
+        entries = []
+        immediate = []
+        err = ""
+        with imap_lock:
+            m = connect()
+            typ, data = m.select('"INBOX"', readonly=True)
+            if typ != "OK":
+                total = 0
+                err = "无法打开文件夹 INBOX"
+            else:
+                total = int((data or [0])[0] or 0)
+                validity = m.untagged_responses.get("UIDVALIDITY")
+                if validity:
+                    current_validity = validity[-1]
+                    if _inbox_validity is not None and _inbox_validity != current_validity:
+                        for key in list(_cache):
+                            if key[0] == "INBOX":
+                                _cache.pop(key, None)
+                    _inbox_validity = current_validity
+                if total:
+                    first_seq = max(1, total - PAGE_SIZE + 1)
+                    typ, raw = m.fetch(f"{first_seq}:{total}", "(UID FLAGS)")
+                    if typ != "OK":
+                        raise RuntimeError("无法获取收件箱最新邮件")
+                    found = {}
+                    for part in raw or []:
+                        meta = part[0] if isinstance(part, tuple) else part
+                        if not isinstance(meta, bytes):
+                            continue
+                        uid_match = re.search(rb"\bUID (\d+)\b", meta)
+                        flags_match = re.search(rb"\bFLAGS \(([^)]*)\)", meta)
+                        if uid_match:
+                            found[uid_match.group(1)] = flags_match.group(1).decode(errors="ignore") if flags_match else ""
+                    entries = sorted(found.items(), key=lambda pair: int(pair[0]), reverse=True)[:PAGE_SIZE]
+                    if not entries:
+                        raise RuntimeError("收件箱最新邮件列表为空，稍后重试")
+                for uid, flags in entries:
+                    needs_notice = pending is not None and pending(uid.decode()) and "\\Seen" not in flags.split()
+                    if ("INBOX", uid) in _cache or needs_notice:
+                        item = _load_inbox_message(m, uid)
+                        if item is not None:
+                            _set_flags(item, flags)
+                            loaded[uid] = item
+                            if needs_notice:
+                                immediate.append(item)
+        # 先发送新邮件提醒，再下载其余未缓存的邮件；网络推送不占用 IMAP 锁。
+        if deliver:
+            for item in immediate:
+                deliver(item)
+        missing = [(uid, flags) for uid, flags in entries if uid not in loaded]
+        if missing:
+            with imap_lock:
+                m = connect()
+                typ, _ = m.select('"INBOX"', readonly=True)
+                if typ != "OK":
+                    raise RuntimeError("无法打开文件夹 INBOX")
+                for uid, flags in missing:
+                    item = _load_inbox_message(m, uid)
+                    if item is not None:
+                        _set_flags(item, flags)
+                        loaded[uid] = item
+        mails = [loaded[uid] for uid, _ in entries if uid in loaded]
     with lock:
         cache.update(mails=mails, updated=time.time(), error=err, total=total,
                      unread=sum(1 for x in mails if x["unread"]))
@@ -318,8 +414,17 @@ def push_speak(text):
     except Exception as e:
         return False, str(e)
 
+def format_speak_code(code):
+    digits = dict(zip("0123456789", "零一二三四五六七八九"))
+    chars = [c for c in str(code).strip() if not c.isspace() and c not in "-—"]
+    return "，".join(digits.get(c, c.upper()) for c in chars)
+
+def otp_speech(code):
+    spoken = format_speak_code(code)
+    return f"收到验证码，{spoken}。再读一遍，{spoken}"
+
 def push_code(code):
-    text = f"收到一个验证码为：{code}，再次复述收到验证码：{code}"
+    text = otp_speech(code)
     ok, err = push_speak(text)
     print("验证码推送", "成功" if ok else "失败", err, flush=True)
     return ok, err
@@ -338,17 +443,138 @@ def notify(mail):
     except Exception:
         pass
 
+class _IdleFile:
+    """保留已读入缓冲的数据，避免 IDLE 等待时遗漏缓冲区内的服务器通知。"""
+    def __init__(self, sock):
+        self.sock = sock
+        self.buffer = bytearray()
+
+    def readline(self, limit=-1):
+        while True:
+            index = self.buffer.find(b"\n")
+            if index >= 0:
+                size = index + 1
+                break
+            if limit and limit > 0 and len(self.buffer) >= limit:
+                size = limit
+                break
+            data = self.sock.recv(65536)
+            if not data:
+                size = len(self.buffer)
+                break
+            self.buffer.extend(data)
+        out = bytes(self.buffer[:size])
+        del self.buffer[:size]
+        return out
+
+    def read(self, size=-1):
+        while size < 0 or len(self.buffer) < size:
+            data = self.sock.recv(65536 if size < 0 else size - len(self.buffer))
+            if not data:
+                break
+            self.buffer.extend(data)
+        size = len(self.buffer) if size < 0 else size
+        out = bytes(self.buffer[:size])
+        del self.buffer[:size]
+        return out
+
+    def close(self):
+        pass
+
+def idle_watch():
+    backoff = 5
+    while True:
+        m = None
+        try:
+            email_value, auth_value = EMAIL, AUTH
+            if not auth_value:
+                time.sleep(5)
+                continue
+            m = imaplib.IMAP4_SSL("imap.qq.com", 993, timeout=30)
+            original_file = m.file
+            m.file = _IdleFile(m.sock)
+            original_file.close()
+            m.login(email_value, auth_value)
+            typ, capabilities = m.capability()
+            caps = b" ".join(x for x in capabilities if isinstance(x, bytes)).upper().split()
+            if typ != "OK" or b"IDLE" not in caps:
+                print("IMAP 不支持 IDLE，使用定时轮询", flush=True)
+                return
+            while (email_value, auth_value) == (EMAIL, AUTH):
+                typ, _ = m.select('"INBOX"', readonly=True)
+                if typ != "OK":
+                    raise RuntimeError("IDLE 无法打开收件箱")
+                tag = m._new_tag()
+                m.send(tag + b" IDLE\r\n")
+                while True:
+                    line = m.readline()
+                    if not line:
+                        raise ConnectionError("IDLE 连接已关闭")
+                    if line.startswith(b"+"):
+                        break
+                    if line.startswith(tag + b" "):
+                        raise RuntimeError("IMAP 拒绝 IDLE")
+                backoff = 5
+                poll_wakeup.set()
+                started = time.monotonic()
+                ended = False
+                while time.monotonic() - started < 20 * 60 and (email_value, auth_value) == (EMAIL, AUTH):
+                    if m.file.buffer or m.sock.pending() or socket_select.select([m.sock], [], [], 1)[0]:
+                        line = m.readline()
+                        if not line:
+                            raise ConnectionError("IDLE 连接已关闭")
+                        if line.startswith(b"* BYE"):
+                            raise ConnectionError("IMAP 服务器结束 IDLE")
+                        if line.startswith(tag + b" "):
+                            ended = True
+                            break
+                        if re.match(rb"\* \d+ (EXISTS|EXPUNGE|FETCH)\b", line, re.I):
+                            poll_wakeup.set()
+                if not ended:
+                    m.send(b"DONE\r\n")
+                    while True:
+                        line = m.readline()
+                        if not line:
+                            raise ConnectionError("IDLE 连接已关闭")
+                        if line.startswith(tag + b" "):
+                            break
+        except Exception as e:
+            print("IDLE 连接异常，定时轮询继续:", type(e).__name__, flush=True)
+        finally:
+            if m is not None:
+                try:
+                    m.shutdown()
+                except Exception:
+                    pass
+        time.sleep(backoff)
+        backoff = min(backoff * 2, 60)
+
 def poll():
     seen = set(json.loads(STATE.read_text(encoding="utf-8")).get("seen", [])) if STATE.exists() else set()
     first = not seen
     while True:
+        poll_wakeup.clear()
+        started = time.monotonic()
+        def deliver(mail):
+            if mail["id"] in seen:
+                return
+            # 先记录，后续刷新失败时也不重复播报。
+            seen.add(mail["id"])
+            print("发现新邮件 UID", mail["id"], "距本轮开始 %.3f 秒" % (time.monotonic() - started), flush=True)
+            notify(mail)
         try:
-            mails, err = refresh_cache()
-            print("拉取", len(mails), "封", err, flush=True)
+            mails, err = refresh_cache(
+                pending=lambda uid: not first and uid not in seen,
+                deliver=deliver,
+            )
+            elapsed = time.monotonic() - started
+            if err or elapsed >= 2:
+                print("拉取", len(mails), "封", "耗时 %.3f 秒" % elapsed, err, flush=True)
             if mails and not first:
+                # 第二次补取成功的新邮件也不能漏掉提醒。
                 for mail in mails:
                     if mail["id"] not in seen and mail["unread"]:
-                        notify(mail)
+                        deliver(mail)
             if mails:
                 seen = {x["id"] for x in mails}
                 STATE.write_text(json.dumps({"seen": list(seen)}))
@@ -357,7 +583,7 @@ def poll():
             with lock:
                 cache["error"] = str(e)
             print("拉取失败:", e, flush=True)
-        time.sleep(5)
+        poll_wakeup.wait(POLL_INTERVAL)
 
 def drop_cache(folder, uid):
     key_uid = uid.encode() if isinstance(uid, str) else uid
@@ -618,4 +844,5 @@ if __name__ == "__main__":
     print("邮箱页 http://%s:%d  授权码:%s" % (HOST, PORT, "已加载" if AUTH else "未加载"), flush=True)
     server = MailServer((HOST, PORT), H)
     threading.Thread(target=poll, daemon=True).start()
+    threading.Thread(target=idle_watch, daemon=True).start()
     server.serve_forever()

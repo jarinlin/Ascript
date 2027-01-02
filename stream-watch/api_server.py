@@ -30,7 +30,11 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 WATCH_LOCK = threading.RLock()
 DAILY_LOCK = threading.RLock()
 CHECK_LOCK = threading.Lock()
+STATUS_LOCK = threading.Lock()
+STATUS_TTL = 10
 MAX_BODY = 64 * 1024
+_STATUS_CACHE = {"task_state": "Unknown", "watcher_running": False, "ts": 0.0}
+_STATUS_REFRESHING = False
 
 logging.basicConfig(
     filename=str(BASE / "api.log"),
@@ -163,7 +167,7 @@ def tail_logs(lines):
     return [redact(line) for line in text.splitlines()[-lines:]]
 
 
-def runtime_status():
+def _query_runtime_status():
     if os.name != "nt":
         return "Unknown", False
     script = r"""
@@ -193,6 +197,46 @@ foreach ($p in $ps) {
     except Exception as e:
         log_error("Status query failed: " + type(e).__name__)
         return "Unknown", False
+
+
+def refresh_runtime_status():
+    global _STATUS_REFRESHING
+    with STATUS_LOCK:
+        if _STATUS_REFRESHING:
+            return _STATUS_CACHE["task_state"], _STATUS_CACHE["watcher_running"]
+        _STATUS_REFRESHING = True
+    try:
+        task_state, running = _query_runtime_status()
+        with STATUS_LOCK:
+            _STATUS_CACHE["task_state"] = task_state
+            _STATUS_CACHE["watcher_running"] = running
+            _STATUS_CACHE["ts"] = time.time()
+        return task_state, running
+    finally:
+        with STATUS_LOCK:
+            _STATUS_REFRESHING = False
+
+
+def runtime_status():
+    now = time.time()
+    with STATUS_LOCK:
+        age = now - _STATUS_CACHE["ts"]
+        if _STATUS_CACHE["ts"] and age < STATUS_TTL:
+            return _STATUS_CACHE["task_state"], _STATUS_CACHE["watcher_running"]
+        stale = (_STATUS_CACHE["task_state"], _STATUS_CACHE["watcher_running"], _STATUS_CACHE["ts"])
+    if stale[2]:
+        threading.Thread(target=refresh_runtime_status, name="status-refresh", daemon=True).start()
+        return stale[0], stale[1]
+    return refresh_runtime_status()
+
+
+def _status_refresher():
+    while True:
+        try:
+            refresh_runtime_status()
+        except Exception:
+            log_error("Background status refresh failed")
+        time.sleep(STATUS_TTL)
 
 
 
@@ -355,10 +399,12 @@ def check_once():
         try:
             out, _ = proc.communicate(timeout=90)
             code = proc.returncode
-            return (200 if code == 0 else 500), {
+            payload = {
                 "ok": code == 0, "exit_code": code,
                 "output": redact(decode_output(out)),
             }
+            payload.update(_check_once_live_fields())
+            return (200 if code == 0 else 500), payload
         except subprocess.TimeoutExpired:
             if os.name == "nt":
                 try:
@@ -379,12 +425,24 @@ def check_once():
             output = redact(decode_output(out))
             if output and not output.endswith("\n"):
                 output += "\n"
-            return 504, {
+            payload = {
                 "ok": False, "exit_code": proc.returncode if proc.returncode not in (None, 0) else -1,
                 "output": output + "check timed out after 90 seconds",
             }
+            payload.update(_check_once_live_fields())
+            return 504, payload
     finally:
         CHECK_LOCK.release()
+
+
+def _check_once_live_fields():
+    live = get_live_cache()
+    return {
+        "cached_at": live.get("cached_at") or "",
+        "rplay_count": len(live.get("rplay") or []),
+        "twitch_count": len(live.get("twitch") or []),
+        "live": live,
+    }
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -568,6 +626,7 @@ def main():
     try:
         ensure_token()
         logging.info("Starting StreamWatch API (pid=%s)", os.getpid())
+        threading.Thread(target=_status_refresher, name="status-cache", daemon=True).start()
         threads = []
         for host in HOSTS:
             t = threading.Thread(target=serve, args=(host,), name=f"listen-{host}")

@@ -1,12 +1,22 @@
 #!/usr/bin/env python3
 """RPLAY + Twitch 开播提醒 -> Telegram。无需登录任一平台。
-RPLAY: livestreams 接口需 x-browser-pass（Turnstile 换取，约1小时有效）。
+RPLAY: livestreams 接口需 x-browser-pass（Turnstile 换取，约 600 秒有效）。
   平时用缓存 pass 纯 HTTP 轮询；pass 失效时才开 Playwright Chromium 续期。
 Twitch: 公开 GQL（网页端 Client-ID），批量查 stream。
 去重: state.json 记录已通知场次，同一场只通知一次。
 """
-import argparse, json, os, sys, time, urllib.request, urllib.parse, gzip
+import argparse
+import gzip
+import http.client
+import json
+import ssl
+import threading
+import time
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from urllib.parse import urlparse
 
 BASE = Path(__file__).resolve().parent
 STATE = BASE / "state.json"
@@ -18,16 +28,27 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36")
 UA_FILE = BASE / ".browser_ua.txt"
 TWITCH_CLIENT_ID = "kimne78kx3ncx6brgo4mv6wki5h1ko"  # Twitch 网页端公开 ID
+PASS_RENEW_AHEAD = 120
+TWITCH_BATCH_SIZE = 10
+TWITCH_BATCH_TIMEOUT = 8
+RPLAY_HTTP_TIMEOUT = 10
+_LOG_LOCK = threading.Lock()
+_BROWSER_LOCK = threading.Lock()
+_RENEW_GUARD = threading.Lock()
+_RENEW_INFLIGHT = False
+_SSL_CTX = ssl.create_default_context()
+_BLOCKED_RESOURCE_TYPES = {"image", "media", "font", "stylesheet"}
 
 
 def log(msg):
     line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
-    print(line, flush=True)
-    try:
-        with open(LOG, "a", encoding="utf-8") as f:
-            f.write(line + "\n")
-    except OSError:
-        pass
+    with _LOG_LOCK:
+        print(line, flush=True)
+        try:
+            with open(LOG, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except OSError:
+            pass
 
 
 def current_ua():
@@ -41,7 +62,112 @@ def current_ua():
     return UA
 
 
+def _header_get(headers, name, default=None):
+    if not headers:
+        return default
+    if name in headers:
+        return headers[name]
+    low = name.lower()
+    for key, value in headers.items():
+        if str(key).lower() == low:
+            return value
+    return default
+
+
+class _ConnPool:
+    def __init__(self, host, maxsize=8):
+        self.host = host
+        self.maxsize = maxsize
+        self._lock = threading.Lock()
+        self._idle = []
+
+    def acquire(self, timeout):
+        conn = None
+        with self._lock:
+            if self._idle:
+                conn = self._idle.pop()
+        if conn is None:
+            conn = http.client.HTTPSConnection(
+                self.host, timeout=timeout, context=_SSL_CTX)
+        else:
+            conn.timeout = timeout
+        return conn
+
+    def release(self, conn):
+        with self._lock:
+            if len(self._idle) < self.maxsize:
+                self._idle.append(conn)
+                return
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    def discard(self, conn):
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+_POOLS = {}
+_POOLS_LOCK = threading.Lock()
+
+
+def _pool_for(host):
+    with _POOLS_LOCK:
+        pool = _POOLS.get(host)
+        if pool is None:
+            pool = _ConnPool(host)
+            _POOLS[host] = pool
+        return pool
+
+
 def http_json(url, data=None, headers=None, timeout=20):
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or not parsed.hostname:
+        return _http_json_urllib(url, data=data, headers=headers, timeout=timeout)
+    path = parsed.path or "/"
+    if parsed.query:
+        path += "?" + parsed.query
+    h = {
+        "User-Agent": current_ua(),
+        "Accept-Encoding": "gzip",
+        "Connection": "keep-alive",
+        "Host": parsed.hostname,
+    }
+    if headers:
+        h.update(headers)
+    body = None
+    method = "GET"
+    if data is not None:
+        body = json.dumps(data).encode()
+        h["Content-Type"] = "application/json"
+        method = "POST"
+    pool = _pool_for(parsed.hostname)
+    last_err = None
+    for _attempt in range(2):
+        conn = pool.acquire(timeout)
+        try:
+            conn.timeout = timeout
+            conn.request(method, path, body=body, headers=h)
+            resp = conn.getresponse()
+            raw = resp.read()
+            resp_headers = {k: v for k, v in resp.getheaders()}
+            encoding = (_header_get(resp_headers, "Content-Encoding") or "").lower()
+            if encoding == "gzip":
+                raw = gzip.decompress(raw)
+            payload = json.loads(raw.decode("utf-8", "replace"))
+            status = resp.status
+            pool.release(conn)
+            return status, resp_headers, payload
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+            pool.discard(conn)
+    raise last_err
+
+
+def _http_json_urllib(url, data=None, headers=None, timeout=20):
     h = {"User-Agent": current_ua(), "Accept-Encoding": "gzip"}
     if headers:
         h.update(headers)
@@ -75,35 +201,108 @@ RPLAY_URL = ("https://api.rplay.live/live/livestreams"
 
 def rplay_fetch_with_pass(pass_value):
     status, headers, data = http_json(
-        RPLAY_URL, headers={"x-browser-pass": pass_value, "platform-type": "rplay"})
-    if headers.get("x-browser-check") == "required":
+        RPLAY_URL,
+        headers={"x-browser-pass": pass_value, "platform-type": "rplay"},
+        timeout=RPLAY_HTTP_TIMEOUT)
+    if _header_get(headers, "x-browser-check") == "required":
         return None
     return data if isinstance(data, list) else None
 
 
+def _load_pass_record():
+    if not PASS_FILE.exists():
+        return None
+    try:
+        saved = json.loads(PASS_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(saved, dict) or not saved.get("pass"):
+        return None
+    return saved
+
+
+def _pass_expires_at(saved):
+    if not saved:
+        return 0.0
+    if saved.get("expires_at"):
+        try:
+            return float(saved["expires_at"])
+        except (TypeError, ValueError):
+            pass
+    try:
+        return float(saved.get("renew_at", 0)) + PASS_RENEW_AHEAD
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def pass_remaining_seconds():
+    saved = _load_pass_record()
+    if not saved:
+        return None
+    return _pass_expires_at(saved) - time.time()
+
+
 def _save_pass(pass_value, expires):
-    expires = int(expires or 3600)
-    PASS_FILE.write_text(json.dumps(
-        {"pass": pass_value, "renew_at": time.time() + expires - 120}),
-        encoding="utf-8")
+    expires = int(expires or 600)
+    now = time.time()
+    PASS_FILE.write_text(json.dumps({
+        "pass": pass_value,
+        "renew_at": now + max(0, expires - PASS_RENEW_AHEAD),
+        "expires_at": now + expires,
+    }), encoding="utf-8")
     log(f"RPLAY pass 已续期，有效约 {expires}s")
+
+
+def _should_allow_request(url, resource_type):
+    host = (urlparse(url).hostname or "").lower()
+    if host.endswith("challenges.cloudflare.com") or host.endswith("cloudflare.com"):
+        return True
+    if resource_type in _BLOCKED_RESOURCE_TYPES:
+        return False
+    return True
+
+
+def _page_evaluate(page, expression):
+    try:
+        return page.evaluate(expression, isolated_context=False)
+    except TypeError:
+        return page.evaluate(expression)
 
 
 def rplay_renew_via_browser():
     """用本机真实 Chrome 打开直播页，等页面自己过 Turnstile 并请求直播列表。
     页面没有自己发出请求时，再用 retry:auto 显式执行一次 Turnstile。返回 list 或 None。"""
+    with _BROWSER_LOCK:
+        return _rplay_renew_via_browser_locked()
+
+
+def _rplay_renew_via_browser_locked():
     try:
         from patchright.sync_api import sync_playwright
     except ImportError:
         from playwright.sync_api import sync_playwright
     fallback_js = r"""
     async () => {
-      if (!window.turnstile) {
+      const waitTurnstile = async (ms) => {
+        const start = Date.now();
+        while (!(window.turnstile && typeof window.turnstile.render === 'function')) {
+          if (Date.now() - start > ms) return false;
+          await new Promise(r => setTimeout(r, 50));
+        }
+        return true;
+      };
+      if (!(await waitTurnstile(1500))) {
         await new Promise((res, rej) => {
+          const exist = document.querySelector('script[src*="turnstile/v0/api.js"]');
+          if (exist) { res(); return; }
           const s = document.createElement('script');
           s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
-          s.onload = res; s.onerror = rej; document.head.appendChild(s);
+          s.onload = res; s.onerror = () => rej('turnstile script load failed');
+          document.head.appendChild(s);
         });
+        if (!(await waitTurnstile(15000))) {
+          throw new Error('turnstile is not ready');
+        }
       }
       const token = await new Promise((res, rej) => {
         const d = document.createElement('div'); document.body.appendChild(d);
@@ -121,13 +320,14 @@ def rplay_renew_via_browser():
     profile = str(BASE / "browser_profile")
     last_err = None
     for headless in (False,):
-        captured = {"pass": None, "expires": None, "data": None, "check": None}
+        captured = {"pass": None, "expires": None, "data": None, "check": None,
+                    "list_seen": False}
+        ctx = None
         try:
             with sync_playwright() as p:
                 kw = dict(headless=False, locale="ko-KR", timezone_id="Asia/Seoul",
                           no_viewport=True,
                           args=["--window-position=-32000,-32000", "--window-size=1280,800"])
-                ctx = None
                 launch_err = None
                 for channel in ("chrome", "msedge", None):
                     try:
@@ -156,41 +356,59 @@ def rplay_renew_via_browser():
                             captured["expires"] = headers.get("x-browser-pass-expires-in")
                         if headers.get("x-browser-check"):
                             captured["check"] = headers.get("x-browser-check")
-                        if "/live/livestreams" in url and resp.status == 200:
-                            try:
-                                data = resp.json()
-                            except Exception:
-                                data = None
-                            if isinstance(data, list) and headers.get("x-browser-check") != "required":
-                                captured["data"] = data
+                        if "/live/livestreams" in url:
+                            captured["list_seen"] = True
+                            if resp.status == 200:
+                                try:
+                                    data = resp.json()
+                                except Exception:
+                                    data = None
+                                if isinstance(data, list) and headers.get("x-browser-check") != "required":
+                                    captured["data"] = data
                     except Exception:
                         pass
+
+                def on_route(route):
+                    req = route.request
+                    try:
+                        if _should_allow_request(req.url, req.resource_type):
+                            route.continue_()
+                        else:
+                            route.abort()
+                    except Exception:
+                        try:
+                            route.continue_()
+                        except Exception:
+                            pass
 
                 ctx.on("response", on_response)
                 ctx.add_init_script(
                     "try{localStorage.setItem('regionalSfwBypass','true')}catch(e){}")
                 page = ctx.pages[0] if ctx.pages else ctx.new_page()
+                page.route("**/*", on_route)
                 page.goto("https://rplay.live/p/live",
                           wait_until="domcontentloaded", timeout=60000)
                 try:
-                    real_ua = page.evaluate("() => navigator.userAgent")
+                    real_ua = _page_evaluate(page, "() => navigator.userAgent")
                     if real_ua:
                         UA_FILE.write_text(real_ua, encoding="utf-8")
                 except Exception:
                     pass
-                deadline = time.time() + 30
+                deadline = time.time() + 3
                 while time.time() < deadline:
                     if captured["data"] is not None and captured["pass"]:
                         break
-                    page.wait_for_timeout(500)
+                    page.wait_for_timeout(50)
                 if captured["data"] is not None:
                     if captured["pass"]:
                         _save_pass(captured["pass"], captured["expires"])
                     ctx.close()
+                    ctx = None
                     return captured["data"]
                 if captured["pass"]:
                     _save_pass(captured["pass"], captured["expires"])
                     ctx.close()
+                    ctx = None
                     data = rplay_fetch_with_pass(captured["pass"])
                     if data is not None:
                         log(f"RPLAY 全站直播 {len(data)} 场（浏览器 pass + HTTP）")
@@ -198,8 +416,31 @@ def rplay_renew_via_browser():
                     last_err = f"headless={headless} 已拿到 pass 但 HTTP 列表失败"
                     log(f"RPLAY 浏览器续期未成功: {last_err}")
                     continue
-                out = page.evaluate(fallback_js)
+                if captured["list_seen"]:
+                    extra = time.time() + 8
+                    while time.time() < extra:
+                        if captured["data"] is not None and captured["pass"]:
+                            break
+                        page.wait_for_timeout(50)
+                    if captured["data"] is not None:
+                        if captured["pass"]:
+                            _save_pass(captured["pass"], captured["expires"])
+                        ctx.close()
+                        ctx = None
+                        return captured["data"]
+                try:
+                    out = _page_evaluate(page, fallback_js)
+                except Exception as eval_err:
+                    if captured.get("data") is not None:
+                        if captured.get("pass"):
+                            _save_pass(captured["pass"], captured.get("expires"))
+                        ctx.close()
+                        ctx = None
+                        return captured["data"]
+                    page.wait_for_timeout(500)
+                    out = _page_evaluate(page, fallback_js)
                 ctx.close()
+                ctx = None
             if out.get("pass"):
                 _save_pass(out["pass"], out.get("expires"))
             data = json.loads(out.get("body") or "[]")
@@ -215,15 +456,21 @@ def rplay_renew_via_browser():
                     except Exception:
                         pass
                 return captured["data"]
+        finally:
+            if ctx is not None:
+                try:
+                    ctx.close()
+                except Exception:
+                    pass
         log(f"RPLAY 浏览器续期未成功: {last_err}")
     return None
 
 
 def rplay_live_list():
-    if PASS_FILE.exists():
+    saved = _load_pass_record()
+    if saved:
         try:
-            saved = json.loads(PASS_FILE.read_text(encoding="utf-8"))
-            if time.time() < saved.get("renew_at", 0):
+            if time.time() < _pass_expires_at(saved) - 5:
                 data = rplay_fetch_with_pass(saved["pass"])
                 if data is not None:
                     return data
@@ -232,31 +479,91 @@ def rplay_live_list():
     return rplay_renew_via_browser()
 
 
+def maybe_prerenew_pass():
+    """常驻轮询时，pass 剩余不足 120 秒则后台续期，避免卡住下一轮拉取。"""
+    global _RENEW_INFLIGHT
+    remain = pass_remaining_seconds()
+    if remain is None or remain >= PASS_RENEW_AHEAD:
+        return
+    with _RENEW_GUARD:
+        if _RENEW_INFLIGHT:
+            return
+        _RENEW_INFLIGHT = True
+
+    def _worker():
+        global _RENEW_INFLIGHT
+        try:
+            log(f"RPLAY pass 剩余 {max(0, int(remain))}s，提前续期")
+            rplay_renew_via_browser()
+        except Exception as e:  # noqa: BLE001
+            log(f"RPLAY 提前续期失败: {e}")
+        finally:
+            with _RENEW_GUARD:
+                _RENEW_INFLIGHT = False
+
+    threading.Thread(target=_worker, name="rplay-prerenew", daemon=True).start()
+
+
+def sleep_with_prerenew(seconds):
+    end = time.time() + max(0, seconds)
+    while True:
+        maybe_prerenew_pass()
+        remain = end - time.time()
+        if remain <= 0:
+            return
+        time.sleep(min(5, remain))
+
+
 # ---------------- Twitch ----------------
-def twitch_live(watch):
+def _twitch_query_chunk(chunk):
+    parts = [f'u{i}:user(login:"{w["login"]}")'
+             "{login displayName stream{id title viewersCount createdAt}}"
+             for i, w in enumerate(chunk)]
+    query = "query{" + " ".join(parts) + "}"
+    _, _, resp = http_json(
+        "https://gql.twitch.tv/gql", data={"query": query},
+        headers={"Client-ID": TWITCH_CLIENT_ID}, timeout=TWITCH_BATCH_TIMEOUT)
+    data = resp.get("data") or {}
     out = []
-    for start in range(0, len(watch), 10):  # GQL 批量过大返回 400，分片
-        chunk = watch[start:start + 10]
-        parts = [f'u{i}:user(login:"{w["login"]}")'
-                 "{login displayName stream{id title viewersCount createdAt}}"
-                 for i, w in enumerate(chunk)]
-        query = "query{" + " ".join(parts) + "}"
-        _, _, resp = http_json("https://gql.twitch.tv/gql", data={"query": query},
-                               headers={"Client-ID": TWITCH_CLIENT_ID})
-        data = resp.get("data") or {}
-        for i, w in enumerate(chunk):
-            u = data.get(f"u{i}")
-            if u and u.get("stream"):
-                s = u["stream"]
-                out.append({"name": u.get("displayName") or w["name"],
-                            "app_name": u["login"],
-                            "live_name": u.get("displayName") or w["name"],
-                            "login": u["login"], "title": s.get("title") or "",
-                            "viewers": s.get("viewersCount"),
-                            "key": f'twitch:{u["login"]}:{time.strftime("%Y-%m-%d")}',
-                            "login_key": u["login"],
-                            "url": f'https://www.twitch.tv/{u["login"]}'})
+    today = time.strftime("%Y-%m-%d")
+    for i, w in enumerate(chunk):
+        u = data.get(f"u{i}")
+        if u and u.get("stream"):
+            s = u["stream"]
+            out.append({"name": u.get("displayName") or w["name"],
+                        "app_name": u["login"],
+                        "live_name": u.get("displayName") or w["name"],
+                        "login": u["login"], "title": s.get("title") or "",
+                        "viewers": s.get("viewersCount"),
+                        "key": f'twitch:{u["login"]}:{today}',
+                        "login_key": u["login"],
+                        "url": f'https://www.twitch.tv/{u["login"]}'})
     return out
+
+
+def twitch_live(watch):
+    if not watch:
+        return [], True
+    chunks = [watch[start:start + TWITCH_BATCH_SIZE]
+              for start in range(0, len(watch), TWITCH_BATCH_SIZE)]
+    out = []
+    failed = 0
+    workers = min(8, len(chunks))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(_twitch_query_chunk, chunk): idx
+                   for idx, chunk in enumerate(chunks)}
+        for fut in as_completed(futures):
+            idx = futures[fut]
+            try:
+                out.extend(fut.result())
+            except Exception as e:  # noqa: BLE001
+                failed += 1
+                log(f"Twitch 批次 {idx + 1}/{len(chunks)} 失败: {e}")
+    if failed and failed == len(chunks):
+        raise RuntimeError(f"Twitch 全部 {failed} 个批次失败")
+    if failed:
+        log(f"Twitch 部分批次失败 {failed}/{len(chunks)}，其余批次结果仍可用")
+    return out, failed == 0
 
 
 # ---------------- 主循环 ----------------
@@ -335,7 +642,6 @@ def in_watch_window(now=None):
     return (20 * 60 + 45) <= minutes < (23 * 60 + 30)
 
 
-
 LIVE_CACHE = BASE / "live_cache.json"
 
 
@@ -382,40 +688,55 @@ def save_live_cache(hits, rplay_ok, twitch_ok):
     tmp.replace(LIVE_CACHE)
 
 
+def _collect_rplay_hits(watch):
+    hits = []
+    streams = rplay_live_list()
+    if streams is None:
+        log("RPLAY 本轮未拿到列表（校验未通过），跳过，不误判下播")
+        return hits, False
+    by_oid = {w["oid"]: w["name"] for w in watch["rplay"]}
+    log(f"RPLAY 全站直播 {len(streams)} 场")
+    for s in streams:
+        oid = s.get("creatorOid")
+        if oid in by_oid and s.get("streamState") == "live":
+            key = f"rplay:{oid}:{s.get('oid') or s.get('_id') or s.get('streamStartTime')}"
+            hits.append({"platform": "RPLAY",
+                         "name": s.get("creatorNickname") or by_oid[oid],
+                         "app_name": by_oid[oid],
+                         "live_name": s.get("creatorNickname") or "",
+                         "title": s.get("title") or "",
+                         "viewers": s.get("viewerCount"),
+                         "key": key, "creator_oid": oid, "url": f"https://rplay.live/live/{oid}"})
+    return hits, True
+
+
+def _collect_twitch_hits(watch):
+    hits = []
+    lives, twitch_ok = twitch_live(watch["twitch"])
+    for h in lives:
+        h["platform"] = "Twitch"
+        hits.append(h)
+    return hits, twitch_ok
+
+
 def check_once(watch, daily, notify=True):
+    started = time.perf_counter()
     hits = []
     rplay_ok = False
     twitch_ok = False
-    # RPLAY
-    try:
-        streams = rplay_live_list()
-        if streams is None:
-            log("RPLAY 本轮未拿到列表（校验未通过），跳过，不误判下播")
-        else:
-            rplay_ok = True
-            by_oid = {w["oid"]: w["name"] for w in watch["rplay"]}
-            log(f"RPLAY 全站直播 {len(streams)} 场")
-            for s in streams:
-                oid = s.get("creatorOid")
-                if oid in by_oid and s.get("streamState") == "live":
-                    key = f"rplay:{oid}:{s.get('oid') or s.get('_id') or s.get('streamStartTime')}"
-                    hits.append({"platform": "RPLAY",
-                                 "name": s.get("creatorNickname") or by_oid[oid],
-                                 "app_name": by_oid[oid],
-                                 "live_name": s.get("creatorNickname") or "",
-                                 "title": s.get("title") or "",
-                                 "viewers": s.get("viewerCount"),
-                                 "key": key, "creator_oid": oid, "url": f"https://rplay.live/live/{oid}"})
-    except Exception as e:  # noqa: BLE001
-        log(f"RPLAY 检查失败: {e}")
-    # Twitch
-    try:
-        for h in twitch_live(watch["twitch"]):
-            h["platform"] = "Twitch"
-            hits.append(h)
-        twitch_ok = True
-    except Exception as e:  # noqa: BLE001
-        log(f"Twitch 检查失败: {e}")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_rplay = pool.submit(_collect_rplay_hits, watch)
+        fut_twitch = pool.submit(_collect_twitch_hits, watch)
+        try:
+            rplay_hits, rplay_ok = fut_rplay.result()
+            hits.extend(rplay_hits)
+        except Exception as e:  # noqa: BLE001
+            log(f"RPLAY 检查失败: {e}")
+        try:
+            twitch_hits, twitch_ok = fut_twitch.result()
+            hits.extend(twitch_hits)
+        except Exception as e:  # noqa: BLE001
+            log(f"Twitch 检查失败: {e}")
 
     for h in hits:
         log(f"在播 {h['platform']} {h['name']} {h['viewers']}人 {h['title'][:60]}")
@@ -444,6 +765,8 @@ def check_once(watch, daily, notify=True):
         save_live_cache(hits, rplay_ok, twitch_ok)
     except Exception as e:  # noqa: BLE001
         log(f"写入直播缓存失败: {e}")
+    log(f"本轮检查完成 {time.perf_counter() - started:.2f}s "
+        f"rplay_ok={rplay_ok} twitch_ok={twitch_ok} hits={len(hits)}")
     return hits
 
 
@@ -465,6 +788,7 @@ def main():
     if not in_watch_window():
         log("当前不在 20:45–23:30 监控时段，退出，不轮询")
         return
+    maybe_prerenew_pass()
     while True:
         if not in_watch_window():
             clear_daily()
@@ -478,6 +802,7 @@ def main():
         except (OSError, ValueError) as e:
             log(f"名单读取失败，本轮继续使用上次名单: {e}")
         daily = load_daily()
+        maybe_prerenew_pass()
         check_once(watch, daily)
         if not in_watch_window():
             clear_daily()
@@ -486,7 +811,7 @@ def main():
         now = time.localtime()
         end = time.mktime((now.tm_year, now.tm_mon, now.tm_mday, 23, 30, 0, 0, 0, -1))
         remain = end - time.time()
-        time.sleep(max(1, min(interval, remain)))
+        sleep_with_prerenew(max(1, min(interval, remain)))
 
 
 if __name__ == "__main__":

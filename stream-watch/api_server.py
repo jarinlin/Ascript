@@ -250,6 +250,34 @@ def _status_refresher():
 
 
 
+def _watched_ids(watch):
+    rplay = {str(item.get("oid") or "") for item in watch.get("rplay") or []}
+    twitch = {str(item.get("login") or "").lower() for item in watch.get("twitch") or []}
+    return rplay, twitch
+
+
+def _filter_live_lists(rplay, twitch, watch):
+    rplay_ids, twitch_ids = _watched_ids(watch)
+    return (
+        [item for item in (rplay or []) if str(item.get("oid") or "") in rplay_ids],
+        [item for item in (twitch or []) if str(item.get("login") or "").lower() in twitch_ids],
+    )
+
+
+def prune_live_cache():
+    if not LIVE_CACHE.exists():
+        return
+    data = read_json(LIVE_CACHE)
+    if not isinstance(data, dict):
+        return
+    with WATCH_LOCK:
+        watch = load_watchlist()
+        rplay, twitch = _filter_live_lists(data.get("rplay"), data.get("twitch"), watch)
+    data["rplay"] = rplay
+    data["twitch"] = twitch
+    write_json(LIVE_CACHE, data)
+
+
 def get_live_cache():
     if not LIVE_CACHE.exists():
         return {
@@ -264,14 +292,17 @@ def get_live_cache():
     data = read_json(LIVE_CACHE)
     if not isinstance(data, dict):
         data = {}
+    with WATCH_LOCK:
+        watch = load_watchlist()
+        rplay, twitch = _filter_live_lists(data.get("rplay"), data.get("twitch"), watch)
     return {
         "ok": True,
         "cached": True,
         "cached_at": data.get("cached_at") or "",
         "rplay_ok": bool(data.get("rplay_ok")),
         "twitch_ok": bool(data.get("twitch_ok")),
-        "rplay": data.get("rplay") or [],
-        "twitch": data.get("twitch") or [],
+        "rplay": rplay,
+        "twitch": twitch,
     }
 
 
@@ -478,6 +509,7 @@ def delete_item(platform, value):
             if (current.lower() == value.lower()) if platform == "twitch" else (current == value):
                 removed = watch[platform].pop(i)
                 write_json(WATCHLIST, watch)
+                prune_live_cache()
                 return 200, {"ok": True, "removed": removed, "count": len(watch[platform])}
     raise APIError(404, "not found")
 

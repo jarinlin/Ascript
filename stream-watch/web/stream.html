@@ -408,6 +408,31 @@
   .toast.bad { color: #b91c1c; }
   .toast:empty { min-height: 0; margin-top: 0; }
 
+  .notice-mask {
+    display: none;
+    position: fixed;
+    inset: 0;
+    z-index: 40;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+    padding: 16px;
+  }
+  .notice-mask.show { display: flex; }
+  .notice {
+    min-width: 168px;
+    max-width: min(320px, 100%);
+    padding: 16px 22px;
+    border-radius: 16px;
+    text-align: center;
+    font-size: 15px;
+    font-weight: 700;
+    color: var(--ink);
+    background: linear-gradient(155deg, rgba(255, 255, 255, 0.96), rgba(240, 248, 255, 0.92));
+    border: 1px solid var(--rim);
+    box-shadow: var(--shadow-win);
+  }
+
   /* ---------- Live Cards ---------- */
   .live-grid {
     display: grid;
@@ -993,6 +1018,10 @@
     </main>
   </div>
 
+  <div class="notice-mask" id="notice" role="status" aria-live="polite">
+    <div class="notice" id="notice-text">删除成功</div>
+  </div>
+
   <div class="modal-mask" id="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title" aria-describedby="modal-text">
     <div class="modal">
       <h3 class="modal-title" id="modal-title">请确认操作</h3>
@@ -1016,7 +1045,8 @@
         checking: false,
         loading: false,
         loadPromise: null,
-        pending: null
+        pending: null,
+        noticeTimer: null
       };
 
       function $(id) { return document.getElementById(id); }
@@ -1031,6 +1061,16 @@
         var el = $("toast");
         el.textContent = msg || "";
         el.className = bad ? "toast bad" : "toast";
+      }
+
+      function showNotice(msg) {
+        var mask = $("notice");
+        $("notice-text").textContent = msg || "";
+        mask.className = "notice-mask show";
+        clearTimeout(state.noticeTimer);
+        state.noticeTimer = setTimeout(function () {
+          mask.className = "notice-mask";
+        }, 1600);
       }
 
       function banner(msg) {
@@ -1142,8 +1182,18 @@
 
       function renderLive() {
         var d = state.live || {};
-        var rList = Array.isArray(d.rplay) ? d.rplay : [];
-        var tList = Array.isArray(d.twitch) ? d.twitch : [];
+        var watchedRplay = {};
+        var watchedTwitch = {};
+        (state.watch.rplay || []).forEach(function (it) { if (it && it.oid) watchedRplay[it.oid] = true; });
+        (state.watch.twitch || []).forEach(function (it) {
+          if (it && it.login) watchedTwitch[String(it.login).toLowerCase()] = true;
+        });
+        var rList = (Array.isArray(d.rplay) ? d.rplay : []).filter(function (it) {
+          return it && it.oid && watchedRplay[it.oid];
+        });
+        var tList = (Array.isArray(d.twitch) ? d.twitch : []).filter(function (it) {
+          return it && it.login && watchedTwitch[String(it.login).toLowerCase()];
+        });
         var all = rList.concat(tList);
 
         state.liveIds = { rplay: {}, twitch: {} };
@@ -1469,6 +1519,7 @@
         try {
           if (state.tab === "rplay") await apiPost("watchlist-rplay-del", {}, "&oid=" + encodeURIComponent(id));
           else await apiPost("watchlist-twitch-del", {}, "&login=" + encodeURIComponent(id));
+          showNotice("删除成功");
           await loadCachedAll();
         } catch (err) {
           toast(err.message || "删除失败", true);

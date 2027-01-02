@@ -44,3 +44,9 @@
 - RPLAY 续期 Chrome 继续屏幕外运行，并在启动后从任务栏隐藏。实测隐藏前任务栏可见，隐藏后不再出现对应窗口。
 - 修复静默守护下 `watch.log` 打印含表情标题时因 GBK 控制台编码导致 watcher 退出的问题。
 - 路由器已部署 `/www/stream.html`（MD5 `5b02c6d436f827a9cf9e8d9030751ab2`）和 `/www/cgi-bin/stream`（MD5 `7c220b34124ae883e537f83f6ea66b54`）。改前备份 `/mnt/usb/backups/stream-page-add-silent-20270102/`。
+
+## 2027-01-02 删除成功提示与在播缓存同步
+
+- 删除主播成功后，页面中央弹出「删除成功」，约 1.6 秒后自动消失。
+- `/api/live` 按当前关注名单过滤在播缓存；删除时同步从 `live_cache.json` 去掉该主播。刷新后「当前在播」不再显示已删除用户。
+- 路由器已部署 `/www/stream.html`（MD5 `120568324e45967d8428a01a1fba5dcd`）。改前备份 `/mnt/usb/backups/stream-page-delete-notice-20270102/`。

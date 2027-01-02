@@ -1,6 +1,3 @@
-.api_token
-.tg_token
-.tg_chat_id
 .browser_pass.json*
 .browser_ua.txt
 .venv/

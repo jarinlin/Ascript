@@ -13,5 +13,7 @@ watcher_status.json
 watchdog_status.json
 watchdog.stop
 watchdog_task.xml
+.mispeaker.json
+.mispeaker_status.json
 __pycache__/
 *.pyc

@@ -31,6 +31,8 @@ LIVE_CACHE = BASE / "live_cache.json"
 TOKEN_FILE = BASE / ".api_token"
 WATCHDOG_STATUS = BASE / "watchdog_status.json"
 WATCHER_STATUS = BASE / "watcher_status.json"
+MISPEAKER_CONFIG = BASE / ".mispeaker.json"
+MISPEAKER_STATUS = BASE / ".mispeaker_status.json"
 API_MUTEX = "Local\\StreamWatchAPI"
 WATCHER_MUTEX = "Local\\StreamWatchWatcher"
 WATCHDOG_MUTEX = "Local\\StreamWatchWatchdog"
@@ -336,9 +338,43 @@ def get_status():
             "twitch_count": len(daily["twitch"]),
         },
         "last_log": last[-1] if last else "",
+        "mispeaker": mispeaker_status(),
     }
     payload.update(schedule)
     return payload
+
+
+def mispeaker_status():
+    enabled = False
+    configured = MISPEAKER_CONFIG.exists()
+    if configured:
+        try:
+            cfg = json.loads(MISPEAKER_CONFIG.read_text(encoding="utf-8-sig"))
+            if isinstance(cfg, dict):
+                enabled = bool(cfg.get("enabled")) and bool(str(cfg.get("app_id") or "").strip()) and bool(
+                    str(cfg.get("app_key") or "").strip()
+                )
+        except (OSError, ValueError, TypeError):
+            enabled = False
+    last_ok = None
+    last_result = ""
+    last_at = ""
+    if MISPEAKER_STATUS.exists():
+        try:
+            saved = json.loads(MISPEAKER_STATUS.read_text(encoding="utf-8-sig"))
+            if isinstance(saved, dict):
+                last_ok = saved.get("last_ok")
+                last_result = str(saved.get("last_result") or "")
+                last_at = str(saved.get("last_at") or "")
+        except (OSError, ValueError, TypeError):
+            pass
+    return {
+        "enabled": enabled,
+        "configured": configured,
+        "last_ok": last_ok,
+        "last_result": last_result,
+        "last_at": last_at,
+    }
 
 
 def text_field(body, key, required=True):

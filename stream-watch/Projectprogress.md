@@ -62,3 +62,12 @@
 - 长驻轮询间隔 15 分钟后，HTTPS keep-alive 连接已被对端关闭，复用时出现 `Remote end closed connection without response`，常见失败 1/4 批次，`twitch_ok=False`。
 - 连接池超过 30 秒的空闲连接直接丢弃；请求失败最多重试 3 次；失败批次再补查。
 - 修复后 18:38 首轮与间隔 15 分钟后的 18:53 轮询均为 `twitch_ok=True`，日志不再出现批次断连。
+
+## 2027-01-02 新增小爱音箱语音播报
+
+- 开播提醒新增独立小爱音箱渠道，Telegram 推送和 `notified_today.json` 去重逻辑保持不变。
+- 音箱请求走独立后台队列，超时 5 秒；服务不可达、超时或 `503 queue_full` 只写日志，不阻塞轮询。
+- 使用独立应用凭据，本地配置 `.mispeaker.json`（已加入 `.gitignore`），模板为 `.mispeaker.example.json`。
+- 播报文案单独生成，控制在短口语；同一轮超过 3 位开播时合并汇总。
+- `/api/status` 增加 `mispeaker.enabled` 与最近一次推送结果，不含密钥。
+- 手动验证：`.venv\Scripts\python.exe stream_watch.py --test-mispeaker`，实测返回入队成功。

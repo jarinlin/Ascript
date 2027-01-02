@@ -1,0 +1,7 @@
+{
+  "enabled": false,
+  "endpoint": "http://100.116.53.50:8898/speak",
+  "app_id": "",
+  "app_key": "",
+  "timeout_sec": 5
+}

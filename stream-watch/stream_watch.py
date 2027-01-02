@@ -19,6 +19,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from urllib.parse import urlparse
 
+from mispeaker_notify import enqueue_hits as enqueue_mispeaker, test_speak as test_mispeaker, wait_idle as wait_mispeaker
 from poll_schedule import current_poll_interval, current_poll_profile
 from runtime_lock import acquire as acquire_lock
 
@@ -904,10 +905,12 @@ def check_once(watch, daily, notify=True):
         except Exception as e:  # noqa: BLE001
             log(f"Twitch 检查失败: {e}")
 
+    new_hits = []
     for h in hits:
         log(f"在播 {h['platform']} {h['name']} {h['viewers']}人 {h['title'][:60]}")
         if already_notified_today(daily, h):
             continue
+        new_hits.append(h)
         if notify:
             app_name = (h.get("app_name") or "").strip()
             live_name = (h.get("live_name") or "").strip()
@@ -925,6 +928,8 @@ def check_once(watch, daily, notify=True):
                     log(f"TG 发送返回非 ok: {h['name']}")
             except Exception as e:  # noqa: BLE001
                 log(f"TG 发送失败 {h['name']}: {e}")
+    if notify and new_hits:
+        enqueue_mispeaker(new_hits, log)
     try:
         save_live_cache(hits, rplay_ok, twitch_ok)
     except Exception as e:  # noqa: BLE001
@@ -939,15 +944,22 @@ def main():
     ap.add_argument("--once", action="store_true", help="只查一轮")
     ap.add_argument("--no-notify", action="store_true", help="只更新缓存，不发送通知")
     ap.add_argument("--test-tg", action="store_true", help="发一条 TG 测试消息")
+    ap.add_argument("--test-mispeaker", action="store_true", help="向小爱音箱发送一条短测试播报")
     ap.add_argument("--interval", type=int, default=0, help="固定轮询秒数；0 表示按分时段策略")
     args = ap.parse_args()
     watch = json.loads((BASE / "watchlist.json").read_text(encoding="utf-8"))
     if args.test_tg:
         print("TG ok" if tg_send("✅ 开播提醒脚本测试：TG 通道正常") else "TG 失败")
         return
+    if args.test_mispeaker:
+        ok, info = test_mispeaker("开播提醒测试")
+        print("mispeaker ok" if ok else f"mispeaker failed: {info}")
+        return
     daily = load_daily()
     if args.once:
         check_once(watch, daily, notify=not args.no_notify)
+        if not args.no_notify:
+            wait_mispeaker(12.0)
         return
     if not acquire_lock(WATCHER_MUTEX):
         return

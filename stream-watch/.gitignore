@@ -3,10 +3,15 @@
 .venv/
 browser_profile*/
 *.log
+*.err.log
 *.bak
 *.bak*
 notified_today.json
 live_cache.json
 state.json
+watcher_status.json
+watchdog_status.json
+watchdog.stop
+watchdog_task.xml
 __pycache__/
 *.pyc

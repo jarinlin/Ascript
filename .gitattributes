@@ -1,0 +1,4 @@
+# Keep OpenWrt CGI/HTML as LF so Windows checkouts do not break ash.
+stream-watch/web/*.cgi text eol=lf
+stream-watch/web/*.html text eol=lf
+*.cgi text eol=lf

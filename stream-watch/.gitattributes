@@ -1,0 +1,7 @@
+web/*.cgi text eol=lf
+web/*.html text eol=lf
+*.cgi text eol=lf
+*.py text eol=lf
+*.bat text eol=crlf
+*.md text eol=lf
+*.json text eol=lf

@@ -1,20 +1,56 @@
 # RPLAY + Twitch 开播提醒
 
-关注主播开播 -> Telegram @asmrst_bot 通知。无需登录 RPLAY/Twitch。
+关注主播开播后通过 Telegram 通知。监控进程和 API 以 7×24 常驻方式运行。
 
-## 用法（Windows 工作电脑）
-1. 整个文件夹放 K 盘任意位置（如 K:\desk\stream-watch）。
-2. 双击 start.bat：首次自动建 venv、装 playwright + chromium，然后开始轮询（60 秒一轮）。
-3. 确认能跑后，双击 install-autostart.bat：创建登录自启计划任务 StreamWatch（无窗口后台跑）。
-4. 停用自启：uninstall-autostart.bat。手动停：任务管理器结束 pythonw，或 schtasks /End /TN StreamWatch。
-5. 自测：test.bat（发 TG 测试 + 查一轮）。
+## 目录
+- 后端：`stream_watch.py`、`api_server.py`、`watchlist.json`、`watchdog.py`、`service_ctl.py`
+- 前端：`web/stream.html`、`web/stream.cgi`（对应路由器 `/www/stream.html`、`/www/cgi-bin/stream`）
+- `web/stream.cgi` 与 `web/stream.html` 使用 LF 换行
+
+## 运行方式
+采用「当前用户登录自启 + `pythonw.exe` 静默守护」，不使用 Windows Service / Session 0。
+原因：RPLAY 续期使用有界面的真实 Chrome 过 Turnstile，并依赖当前用户的 Clash / 浏览器配置。交互会话中已实测续期成功。
+
+守护进程负责：
+- 登录后自动拉起 `stream_watch.py` 与 `api_server.py`
+- 子进程退出后自动重启
+- 用命名互斥锁防止多开
+- 全程无窗口
+
+API 继续只监听 `127.0.0.1:18082` 和 `100.127.202.63:18082`。
+
+## 轮询频率
+- `19:00–01:00`：每 300 秒
+- 其余时段：每 900 秒
+- 参数在 `poll_schedule.py`
+
+当日去重仍按自然日：`notified_today.json` 的日期不是今天时自动清空。
+
+## 服务管理
+在本目录执行：
+
+```bat
+.venv\Scripts\python.exe service_ctl.py install
+.venv\Scripts\python.exe service_ctl.py start
+.venv\Scripts\python.exe service_ctl.py stop
+.venv\Scripts\python.exe service_ctl.py restart
+.venv\Scripts\python.exe service_ctl.py status
+.venv\Scripts\python.exe service_ctl.py uninstall
+```
+
+- `install-autostart.bat`：安装登录自启并立即启动
+- `uninstall-autostart.bat`：停止并删除自启
+- `start.bat`：启动守护
+- `test.bat`：发 TG 测试并手动查一轮
+
+旧计划任务 `StreamWatch`、`StreamWatchAPI` 已由 `StreamWatchWatchdog` 取代。
 
 ## 说明
-- 名单在 watchlist.json：RPLAY 46 位（creatorOid）、Twitch 37 位（login），增删改这里。
-- TG token/chat_id 在 .tg_token / .tg_chat_id，别外传。
-- RPLAY 接口需浏览器校验（Turnstile）：平时用缓存 pass 纯 HTTP 轮询；
-  pass 约 1 小时过期，过期时脚本会自动开一个 Chromium 窗口十几秒续期，属正常，别关它。
-  若续期失败本轮跳过 RPLAY（不误报），下轮重试；Twitch 不受影响。
-- 去重：state.json 记录已通知场次，同一场只通知一次；首次运行会通知当前正在播的。
-- 日志：watch.log。
-- 前提：电脑能正常访问 rplay.live / twitch.tv / api.telegram.org（Clash 分流即可）。
+- 名单在 `watchlist.json`
+- 面板新增主播时粘贴直播链接或 ID，先查询平台真实名称并确认后再写入名单
+- 页面「立即检查」只更新缓存，不发送 Telegram；后台轮询仍按当日去重通知
+- 右上角刷新和「刷新日志」只重新读取缓存与日志
+- RPLAY 续期仍使用有界面 Chrome，窗口移出屏幕并从任务栏隐藏
+- TG 与 API 凭据文件不要外传
+- 日志：`watch.log`、`api.log`、`watchdog.log`
+- 前提：电脑能访问 rplay.live / twitch.tv / api.telegram.org

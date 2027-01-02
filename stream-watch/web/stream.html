@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#e6effa">
 <title>开播监控 · Jarinwrt</title>
-<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%2338bdf8'/%3E%3Cstop offset='1' stop-color='%232563eb'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='9' fill='url(%23g)'/%3E%3Ccircle cx='16' cy='16' r='3.5' fill='none' stroke='%23fff' stroke-width='2.2'/%3E%3Cpath d='M9.5 11.5a8.5 8.5 0 0 0 0 9M22.5 11.5a8.5 8.5 0 0 1 0 9' fill='none' stroke='%23fff' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='15' fill='%23e8f4ff'/%3E%3Cg fill='none' stroke='%230284c7' stroke-width='1.8' stroke-linecap='round'%3E%3Ccircle cx='16' cy='16' r='3.2'/%3E%3Cpath d='M9.2 12.2a8.2 8.2 0 0 0 0 7.6M22.8 12.2a8.2 8.2 0 0 1 0 7.6'/%3E%3Cpath d='M6.2 9.4a12 12 0 0 0 0 13.2M25.8 9.4a12 12 0 0 1 0 13.2'/%3E%3C/g%3E%3C/svg%3E">
 <style>
   :root {
     --ink: #0f1b2d;
@@ -107,15 +107,16 @@
   }
 
   .logo-badge {
-    width: 28px;
-    height: 28px;
-    border-radius: 9px;
+    width: 30px;
+    height: 30px;
+    border-radius: 50%;
     flex: none;
     display: grid;
     place-items: center;
-    color: #fff;
-    background: linear-gradient(145deg, #38bdf8, #2563eb);
-    box-shadow: 0 4px 12px rgba(37, 99, 235, 0.28);
+    color: #0284c7;
+    background: linear-gradient(145deg, rgba(214, 240, 255, 0.92), rgba(178, 220, 250, 0.66));
+    border: 1px solid rgba(255, 255, 255, 0.9);
+    box-shadow: 0 6px 14px -8px rgba(32, 68, 120, 0.25), inset 0 1px 1px rgba(255, 255, 255, 0.95);
   }
 
   .topbar h1 {
@@ -625,7 +626,7 @@
   }
   .add-row {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: 1fr;
     gap: 7px;
   }
 
@@ -876,15 +877,13 @@
       </a>
       <div class="brand">
         <span class="logo-badge" aria-hidden="true">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.2"/><path d="M5.2 8.2a8.2 8.2 0 0 1 0 7.6M18.8 8.2a8.2 8.2 0 0 0 0 7.6"/><path d="M2.8 5.6a12 12 0 0 1 0 12.8M21.2 5.6a12 12 0 0 0 0 12.8"/></svg>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.2"/><path d="M5.2 8.2a8.2 8.2 0 0 1 0 7.6M18.8 8.2a8.2 8.2 0 0 0 0 7.6"/><path d="M2.8 5.6a12 12 0 0 1 0 12.8M21.2 5.6a12 12 0 0 0 0 12.8"/></svg>
         </span>
         <h1>开播监控</h1>
-        <span class="sub-note">RPLAY / Twitch 缓存与通知控台</span>
       </div>
       <div class="top-right">
         <span class="chip" id="cache-chip">缓存读取中</span>
-        <span class="summary-pill" id="sum-pill"><span class="dot" id="sum-dot"></span><span id="sum-text">连接中</span></span>
-        <button class="icon-btn" id="btn-refresh" type="button" title="重新读取页面数据（不查询平台）" aria-label="刷新页面数据">
+        <button class="icon-btn" id="btn-refresh" type="button" title="刷新" aria-label="刷新">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
         </button>
       </div>
@@ -907,8 +906,8 @@
               <div class="s" id="stTaskSub">StreamWatch</div>
             </div>
             <div class="kpi">
-              <div class="k">监控时段</div>
-              <div class="v" id="stWindow">20:45–23:30</div>
+              <div class="k">运行模式</div>
+              <div class="v" id="stWindow">全天运行</div>
               <div class="s" id="stWindowSub">-</div>
             </div>
             <div class="kpi">
@@ -924,7 +923,7 @@
           </div>
           <button class="btn-primary" id="btn-check" type="button">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 4 20 12 6 20 6 4"/></svg>
-            <span id="btn-check-label">立即检查一次（刷新缓存并通知）</span>
+            <span id="btn-check-label">立即检查</span>
           </button>
           <div class="toast" id="toast" role="status" aria-live="polite"></div>
         </section>
@@ -981,8 +980,7 @@
           </div>
           <div class="add-box">
             <div class="add-row">
-              <input class="inp" type="text" id="add-id" placeholder="oid 或直播链接" autocomplete="off">
-              <input class="inp" type="text" id="add-name" placeholder="显示名称" autocomplete="off">
+              <input class="inp" type="text" id="add-id" placeholder="粘贴直播链接或 oid" autocomplete="off">
             </div>
             <button class="btn-primary" id="btn-add" type="button" style="height:34px; padding:0 12px;">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
@@ -1043,9 +1041,7 @@
       }
 
       function setSummary(kind, text) {
-        $("sum-dot").className = "dot" + (kind ? " " + kind : "");
-        $("sum-pill").className = "summary-pill" + (kind ? " " + kind : "");
-        $("sum-text").textContent = text;
+        return;
       }
 
       function responseLooksLikeLogin(r) {
@@ -1172,7 +1168,7 @@
 
         if (!all.length) {
           $("liveList").innerHTML = '<div class="empty" style="grid-column:1/-1;">' +
-            (d.cached_at ? "当前缓存中没有关注中的在播主播" : "尚无在播缓存，可点击「立即检查一次」生成缓存") +
+            (d.cached_at ? "当前缓存中没有关注中的在播主播" : "尚无在播缓存，可点击「立即检查」生成缓存") +
             "</div>";
           return;
         }
@@ -1218,8 +1214,7 @@
         $("cnt-rplay").textContent = String(state.watch.rplay.length);
         $("cnt-twitch").textContent = String(state.watch.twitch.length);
         $("watchMeta").textContent = "RPLAY " + state.watch.rplay.length + " · Twitch " + state.watch.twitch.length;
-        $("add-id").placeholder = isRplay ? "oid 或直播链接" : "login 或 Twitch 链接";
-        $("add-name").placeholder = isRplay ? "显示名称（必填）" : "显示名称（可选）";
+        $("add-id").placeholder = isRplay ? "粘贴直播链接或 oid" : "粘贴 Twitch 链接或 login";
 
         var rows = (list || []).filter(function (it) {
           if (!q) return true;
@@ -1328,10 +1323,13 @@
           var taskEl = $("stTask");
           taskEl.textContent = status.watcher_running ? "轮询中" : (status.task_state || "-");
           taskEl.className = "v" + (status.watcher_running ? " ok" : "");
-          $("stTaskSub").textContent = "计划任务 · " + (status.task_state || "-");
+          $("stTaskSub").textContent = (status.watchdog_running ? "守护运行中" : "守护未运行") + " · " + (status.task_state || "-");
 
-          $("stWindow").textContent = status.window || "20:45-23:30";
-          $("stWindowSub").textContent = status.in_window ? "当前处于时段内" : "当前处于时段外";
+          var intervalMin = status.poll_interval_sec ? Math.round(status.poll_interval_sec / 60) : 0;
+          $("stWindow").textContent = "全天运行";
+          $("stWindowSub").textContent = (status.poll_profile === "peak" ? "晚间高峰" : "其余时段") +
+            (intervalMin ? (" · 每 " + intervalMin + " 分钟") : "") +
+            (status.peak_window ? (" · 高峰 " + status.peak_window) : "");
 
           var pollTs = parsePollTime(status.last_log);
           $("stPoll").textContent = pollTs ? shortTime(pollTs) : "-";
@@ -1344,7 +1342,7 @@
 
           $("updatedAt").textContent = status.server_time || "";
           setSummary(
-            status.watcher_running ? "online" : (status.in_window ? "warn" : "online"),
+            status.watcher_running ? "online" : "warn",
             status.watcher_running ? "监控运行中" : "接口在线"
           );
           banner("");
@@ -1369,7 +1367,6 @@
         $("btn-refresh").classList.add("spin");
         try {
           await loadCachedAll();
-          if (!$("banner").classList.contains("show")) toast("已重新读取页面数据");
         } finally {
           $("btn-refresh").disabled = false;
           $("btn-refresh").classList.remove("spin");
@@ -1387,7 +1384,6 @@
           renderLive();
           renderWatch();
           renderLogs(results[0].lines || []);
-          toast("已刷新日志与本地缓存");
         } catch (err) {
           toast(err.message || "日志读取失败", true);
         } finally {
@@ -1399,8 +1395,7 @@
         if (state.checking) return;
         state.checking = true;
         $("btn-check").disabled = true;
-        $("btn-check-label").textContent = "正在重新查询 RPLAY / Twitch…";
-        toast("正在实时检查并更新缓存（可能发送 Telegram，最长约 100 秒）…");
+        $("btn-check-label").textContent = "检查中";
         try {
           var ctrl = new AbortController();
           var timer = setTimeout(function () { ctrl.abort(); }, 120000);
@@ -1412,14 +1407,14 @@
           });
           clearTimeout(timer);
           var data = await readJson(r);
-          toast(data.ok ? "本轮检查完成，缓存已更新" : (data.error || "检查失败"), !data.ok);
+          if (!data.ok) toast(data.error || "检查失败", true);
           await loadCachedAll();
         } catch (err) {
-          toast(err.name === "AbortError" ? "检查超时，请稍后刷新查看日志与缓存" : (err.message || "检查失败"), true);
+          toast(err.name === "AbortError" ? "检查超时" : (err.message || "检查失败"), true);
         } finally {
           state.checking = false;
           $("btn-check").disabled = false;
-          $("btn-check-label").textContent = "立即检查一次（刷新缓存并通知）";
+          $("btn-check-label").textContent = "立即检查";
         }
       }
 
@@ -1445,16 +1440,17 @@
 
       $("btn-add").addEventListener("click", async function () {
         var id = ($("add-id").value || "").trim();
-        var name = ($("add-name").value || "").trim();
-        if (!id) { toast("请填写 oid / login 或直播链接", true); return; }
-        if (state.tab === "rplay" && !name) { toast("RPLAY 需要填写显示名称", true); return; }
+        if (!id) { toast(state.tab === "rplay" ? "请粘贴直播链接或 oid" : "请粘贴 Twitch 链接或 login", true); return; }
         $("btn-add").disabled = true;
         try {
-          if (state.tab === "rplay") await apiPost("watchlist-rplay", { oid: id, name: name });
-          else await apiPost("watchlist-twitch", name ? { login: id, name: name } : { login: id });
+          var resolved = await apiGet("resolve", "&platform=" + encodeURIComponent(state.tab) + "&q=" + encodeURIComponent(id));
+          var item = resolved.item || {};
+          var key = state.tab === "rplay" ? item.oid : item.login;
+          var ok = await ask("确认添加主播", "确认添加「" + (item.name || key) + "」（" + key + "）到关注列表？");
+          if (!ok) return;
+          if (state.tab === "rplay") await apiPost("watchlist-rplay", { oid: key });
+          else await apiPost("watchlist-twitch", { login: key });
           $("add-id").value = "";
-          $("add-name").value = "";
-          toast("已加入关注列表");
           await loadCachedAll();
         } catch (err) {
           toast(err.message || "新增失败", true);
@@ -1473,7 +1469,6 @@
         try {
           if (state.tab === "rplay") await apiPost("watchlist-rplay-del", {}, "&oid=" + encodeURIComponent(id));
           else await apiPost("watchlist-twitch-del", {}, "&login=" + encodeURIComponent(id));
-          toast("已删除 " + name);
           await loadCachedAll();
         } catch (err) {
           toast(err.message || "删除失败", true);
@@ -1485,7 +1480,6 @@
         if (!ok) return;
         try {
           await apiPost("notified-clear", {});
-          toast("今日通知记录已清空");
           await loadCachedAll();
         } catch (err) {
           toast(err.message || "清空失败", true);

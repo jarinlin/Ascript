@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Authenticated management API for StreamWatch. Python stdlib only."""
 import base64
+import gzip
 import hmac
 import json
 import logging
@@ -12,17 +13,27 @@ import tempfile
 import threading
 import time
 import traceback
+import urllib.error
+import urllib.request
 from collections import deque
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
+
+from poll_schedule import schedule_status
+from runtime_lock import acquire as acquire_lock, is_held
 
 BASE = Path(__file__).resolve().parent
 WATCHLIST = BASE / "watchlist.json"
 DAILY = BASE / "notified_today.json"
 LIVE_CACHE = BASE / "live_cache.json"
 TOKEN_FILE = BASE / ".api_token"
+WATCHDOG_STATUS = BASE / "watchdog_status.json"
+WATCHER_STATUS = BASE / "watcher_status.json"
+API_MUTEX = "Local\\StreamWatchAPI"
+WATCHER_MUTEX = "Local\\StreamWatchWatcher"
+WATCHDOG_MUTEX = "Local\\StreamWatchWatchdog"
 PORT = 18082
 HOSTS = ("127.0.0.1", "100.127.202.63")
 TZ = timezone(timedelta(hours=8))
@@ -33,7 +44,13 @@ CHECK_LOCK = threading.Lock()
 STATUS_LOCK = threading.Lock()
 STATUS_TTL = 10
 MAX_BODY = 64 * 1024
-_STATUS_CACHE = {"task_state": "Unknown", "watcher_running": False, "ts": 0.0}
+_STATUS_CACHE = {
+    "task_state": "Unknown",
+    "watcher_running": False,
+    "watchdog_running": False,
+    "api_running": True,
+    "ts": 0.0,
+}
 _STATUS_REFRESHING = False
 
 logging.basicConfig(
@@ -167,51 +184,44 @@ def tail_logs(lines):
     return [redact(line) for line in text.splitlines()[-lines:]]
 
 
-def _query_runtime_status():
-    if os.name != "nt":
-        return "Unknown", False
-    script = r"""
-$ErrorActionPreference = 'Stop'
-$state = 'Unknown'
-try { $state = [string](Get-ScheduledTask -TaskName 'StreamWatch' -ErrorAction Stop).State } catch {}
-$running = $false
-$ps = @(Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'")
-foreach ($p in $ps) {
-  if ($p.CommandLine -and $p.CommandLine -match 'stream_watch\.py' -and $p.CommandLine -notmatch '--once|--test-tg') {
-    $running = $true
-  }
-}
-@{task_state=$state; watcher_running=$running} | ConvertTo-Json -Compress
-"""
-    encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+def _read_json_file(path):
     try:
-        result = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            timeout=10, creationflags=NO_WINDOW,
-        )
-        if result.returncode != 0:
-            raise RuntimeError("Windows status query failed")
-        data = json.loads(result.stdout.decode("utf-8-sig", "replace"))
-        return str(data.get("task_state") or "Unknown"), bool(data.get("watcher_running"))
-    except Exception as e:
-        log_error("Status query failed: " + type(e).__name__)
-        return "Unknown", False
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _query_runtime_status():
+    watchdog_running = is_held(WATCHDOG_MUTEX)
+    watcher_running = is_held(WATCHER_MUTEX)
+    watchdog = _read_json_file(WATCHDOG_STATUS)
+    watcher = _read_json_file(WATCHER_STATUS)
+    if watcher.get("pid") and watcher_running is False:
+        watcher_running = is_held(WATCHER_MUTEX)
+    task_state = "Running" if watchdog_running else ("Ready" if watcher_running else "Stopped")
+    return {
+        "task_state": task_state,
+        "watcher_running": watcher_running,
+        "watchdog_running": watchdog_running,
+        "api_running": True,
+        "watchdog": watchdog,
+        "watcher": watcher,
+    }
 
 
 def refresh_runtime_status():
     global _STATUS_REFRESHING
     with STATUS_LOCK:
         if _STATUS_REFRESHING:
-            return _STATUS_CACHE["task_state"], _STATUS_CACHE["watcher_running"]
+            return dict(_STATUS_CACHE)
         _STATUS_REFRESHING = True
     try:
-        task_state, running = _query_runtime_status()
+        data = _query_runtime_status()
         with STATUS_LOCK:
-            _STATUS_CACHE["task_state"] = task_state
-            _STATUS_CACHE["watcher_running"] = running
+            _STATUS_CACHE.update(data)
             _STATUS_CACHE["ts"] = time.time()
-        return task_state, running
+            return dict(_STATUS_CACHE)
     finally:
         with STATUS_LOCK:
             _STATUS_REFRESHING = False
@@ -222,11 +232,11 @@ def runtime_status():
     with STATUS_LOCK:
         age = now - _STATUS_CACHE["ts"]
         if _STATUS_CACHE["ts"] and age < STATUS_TTL:
-            return _STATUS_CACHE["task_state"], _STATUS_CACHE["watcher_running"]
-        stale = (_STATUS_CACHE["task_state"], _STATUS_CACHE["watcher_running"], _STATUS_CACHE["ts"])
-    if stale[2]:
+            return dict(_STATUS_CACHE)
+        stale = dict(_STATUS_CACHE)
+    if stale.get("ts"):
         threading.Thread(target=refresh_runtime_status, name="status-refresh", daemon=True).start()
-        return stale[0], stale[1]
+        return stale
     return refresh_runtime_status()
 
 
@@ -266,22 +276,28 @@ def get_live_cache():
 
 
 def get_status():
-    task_state, running = runtime_status()
+    runtime = runtime_status()
     now = datetime.now(TZ)
-    minutes = now.hour * 60 + now.minute
+    schedule = schedule_status(now)
+    watcher = runtime.get("watcher") or {}
+    if watcher.get("poll_interval_sec"):
+        schedule["poll_interval_sec"] = int(watcher["poll_interval_sec"])
+    if watcher.get("poll_profile"):
+        schedule["poll_profile"] = watcher["poll_profile"]
     with WATCH_LOCK:
         watch = load_watchlist()
         counts = {k: len(watch[k]) for k in ("rplay", "twitch")}
     daily = load_daily()
     last = tail_logs(1)
-    return {
+    payload = {
         "ok": True,
         "server_time": now.strftime("%Y-%m-%d %H:%M:%S"),
         "timezone": "Asia/Shanghai",
-        "window": "20:45-23:30",
-        "in_window": 20 * 60 + 45 <= minutes < 23 * 60 + 30,
-        "task_state": task_state,
-        "watcher_running": running,
+        "task_state": runtime.get("task_state") or "Unknown",
+        "watcher_running": bool(runtime.get("watcher_running")),
+        "watchdog_running": bool(runtime.get("watchdog_running")),
+        "api_running": True,
+        "service_mode": "interactive-watchdog",
         "watchlist_counts": counts,
         "notified_today": {
             "date": daily["date"],
@@ -290,6 +306,8 @@ def get_status():
         },
         "last_log": last[-1] if last else "",
     }
+    payload.update(schedule)
+    return payload
 
 
 def text_field(body, key, required=True):
@@ -337,22 +355,113 @@ def parse_twitch(value):
     return value
 
 
+def _http_json(url, headers=None, data=None, timeout=12):
+    req = urllib.request.Request(url, data=data, headers=headers or {}, method="POST" if data else "GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+            status = resp.status
+    except urllib.error.HTTPError as e:
+        raw = e.read() if e.fp else b""
+        status = e.code
+    except (urllib.error.URLError, TimeoutError, OSError):
+        raise APIError(502, "平台查询失败，请稍后重试")
+    if raw[:2] == b"\x1f\x8b":
+        try:
+            raw = gzip.decompress(raw)
+        except OSError:
+            raise APIError(502, "平台返回无法解析")
+    if status == 404:
+        return status, None
+    if status >= 400:
+        raise APIError(502, "平台查询失败，请稍后重试")
+    if not raw:
+        return status, None
+    try:
+        return status, json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise APIError(502, "平台返回无法解析")
+
+
+def _rplay_display_name(meta):
+    if not isinstance(meta, dict):
+        return ""
+    multi = meta.get("multiLangNick")
+    if isinstance(multi, dict):
+        for key in ("zh", "cn", "en", "jp", "ko"):
+            value = multi.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    nick = meta.get("nickname")
+    return nick.strip() if isinstance(nick, str) else ""
+
+
+def resolve_rplay(value):
+    oid = parse_rplay(value)
+    status, data = _http_json(
+        "https://api.rplay.live/account/getuser?userOid=" + quote(oid),
+        headers={
+            "User-Agent": "Mozilla/5.0",
+            "platform-type": "rplay",
+            "Accept-Encoding": "gzip",
+        },
+    )
+    if status == 404 or not isinstance(data, dict):
+        raise APIError(404, "找不到该 RPLAY 主播，请检查链接或 oid")
+    found = str(data.get("_id") or data.get("oid") or "").strip()
+    name = _rplay_display_name(data)
+    if not found or found != oid or not name:
+        raise APIError(404, "找不到该 RPLAY 主播，请检查链接或 oid")
+    return {"platform": "rplay", "oid": oid, "name": name}
+
+
+def resolve_twitch(value):
+    login = parse_twitch(value)
+    payload = json.dumps({
+        "query": "query($login:String!){user(login:$login){login displayName}}",
+        "variables": {"login": login},
+    }).encode("utf-8")
+    _, data = _http_json(
+        "https://gql.twitch.tv/gql",
+        headers={
+            "Client-ID": "kimne78kx3ncx6brgo4mv6wki5h1ko",
+            "Content-Type": "application/json",
+        },
+        data=payload,
+    )
+    user = data.get("data", {}).get("user") if isinstance(data, dict) else None
+    if not isinstance(user, dict) or not user.get("login"):
+        raise APIError(404, "找不到该 Twitch 主播，请检查链接或 login")
+    name = str(user.get("displayName") or user.get("login")).strip()
+    return {"platform": "twitch", "login": str(user["login"]).strip().lower(), "name": name}
+
+
+def resolve_item(platform, query):
+    if platform == "rplay":
+        return resolve_rplay(query)
+    if platform == "twitch":
+        return resolve_twitch(query)
+    raise APIError(400, "platform must be rplay or twitch")
+
+
 def add_item(platform, body):
     if platform == "rplay":
         key = "oid"
-        value = parse_rplay(text_field(body, "oid"))
-        name = text_field(body, "name")
+        resolved = resolve_rplay(text_field(body, "oid"))
+        value = resolved["oid"]
+        name = resolved["name"]
     else:
         key = "login"
-        value = parse_twitch(text_field(body, "login"))
-        name = text_field(body, "name", required=False) or value
+        resolved = resolve_twitch(text_field(body, "login"))
+        value = resolved["login"]
+        name = resolved["name"]
     item = {"name": name, key: value}
     with WATCH_LOCK:
         watch = load_watchlist()
         for existing in watch[platform]:
             current = str(existing.get(key, ""))
             if (current.lower() == value.lower()) if platform == "twitch" else (current == value):
-                raise APIError(409, "already exists")
+                raise APIError(409, "已在关注列表中")
         watch[platform].append(item)
         write_json(WATCHLIST, watch)
         count = len(watch[platform])
@@ -391,7 +500,7 @@ def check_once():
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONUTF8"] = "1"
         proc = subprocess.Popen(
-            [python, str(BASE / "stream_watch.py"), "--once"],
+            [python, str(BASE / "stream_watch.py"), "--once", "--no-notify"],
             cwd=str(BASE), env=env, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             creationflags=NO_WINDOW,
@@ -523,6 +632,7 @@ class Handler(BaseHTTPRequestHandler):
                 "/api/status": "GET",
                 "/api/live": "GET",
                 "/api/watchlist": "GET",
+                "/api/resolve": "GET",
                 "/api/watchlist/rplay": "POST",
                 "/api/watchlist/twitch": "POST",
                 "/api/notified": "GET",
@@ -546,6 +656,15 @@ class Handler(BaseHTTPRequestHandler):
                 result = (200, get_status())
             elif path == "/api/live":
                 result = (200, get_live_cache())
+            elif path == "/api/resolve":
+                query = parse_qs(parsed.query, keep_blank_values=True)
+                platform = (query.get("platform", [""])[0] or "").strip().lower()
+                raw = (query.get("q", [""])[0] or "").strip()
+                if not raw:
+                    raise APIError(400, "q is required")
+                if len(raw) > 2048:
+                    raise APIError(400, "q is too long")
+                result = (200, {"ok": True, "item": resolve_item(platform, raw)})
             elif path == "/api/watchlist":
                 watch = load_watchlist()
                 result = (200, {
@@ -624,6 +743,9 @@ def serve(host):
 
 def main():
     try:
+        if not acquire_lock(API_MUTEX):
+            logging.info("StreamWatch API already running, exit")
+            return
         ensure_token()
         logging.info("Starting StreamWatch API (pid=%s)", os.getpid())
         threading.Thread(target=_status_refresher, name="status-cache", daemon=True).start()

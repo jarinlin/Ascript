@@ -9,6 +9,7 @@ import argparse
 import gzip
 import http.client
 import json
+import os
 import ssl
 import threading
 import time
@@ -17,6 +18,9 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from urllib.parse import urlparse
+
+from poll_schedule import current_poll_interval, current_poll_profile
+from runtime_lock import acquire as acquire_lock
 
 BASE = Path(__file__).resolve().parent
 STATE = BASE / "state.json"
@@ -38,16 +42,20 @@ _RENEW_GUARD = threading.Lock()
 _RENEW_INFLIGHT = False
 _SSL_CTX = ssl.create_default_context()
 _BLOCKED_RESOURCE_TYPES = {"image", "media", "font", "stylesheet"}
+_BROWSER_IMAGES = {"chrome.exe", "msedge.exe", "chromium.exe"}
 
 
 def log(msg):
     line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
     with _LOG_LOCK:
-        print(line, flush=True)
         try:
             with open(LOG, "a", encoding="utf-8") as f:
                 f.write(line + "\n")
         except OSError:
+            pass
+        try:
+            print(line, flush=True)
+        except Exception:
             pass
 
 
@@ -250,7 +258,6 @@ def _save_pass(pass_value, expires):
         "renew_at": now + max(0, expires - PASS_RENEW_AHEAD),
         "expires_at": now + expires,
     }), encoding="utf-8")
-    log(f"RPLAY pass 已续期，有效约 {expires}s")
 
 
 def _should_allow_request(url, resource_type):
@@ -267,6 +274,126 @@ def _page_evaluate(page, expression):
         return page.evaluate(expression, isolated_context=False)
     except TypeError:
         return page.evaluate(expression)
+
+
+def _process_table():
+    if os.name != "nt":
+        return {}
+    import ctypes
+    from ctypes import wintypes
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    snap = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
+    if snap == wintypes.HANDLE(-1).value:
+        return {}
+    entry = PROCESSENTRY32W()
+    entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+    table = {}
+    try:
+        if not kernel32.Process32FirstW(snap, ctypes.byref(entry)):
+            return {}
+        while True:
+            table[int(entry.th32ProcessID)] = (
+                int(entry.th32ParentProcessID),
+                entry.szExeFile.lower(),
+            )
+            if not kernel32.Process32NextW(snap, ctypes.byref(entry)):
+                break
+    finally:
+        kernel32.CloseHandle(snap)
+    return table
+
+
+def _browser_pids():
+    return {pid for pid, (_, name) in _process_table().items() if name in _BROWSER_IMAGES}
+
+
+def _expand_pids(roots):
+    table = _process_table()
+    owned = set(roots)
+    changed = True
+    while changed:
+        changed = False
+        for pid, (parent, _) in table.items():
+            if pid not in owned and parent in owned:
+                owned.add(pid)
+                changed = True
+    return owned
+
+
+def _hide_windows_from_taskbar(pids):
+    if os.name != "nt" or not pids:
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    GWL_EXSTYLE = -20
+    WS_EX_TOOLWINDOW = 0x00000080
+    WS_EX_APPWINDOW = 0x00040000
+    SW_HIDE = 0
+    SW_SHOWNOACTIVATE = 4
+    SWP_NOSIZE = 0x0001
+    SWP_NOACTIVATE = 0x0010
+    SWP_SHOWWINDOW = 0x0040
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def _enum(hwnd, _lparam):
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value not in pids:
+            return True
+        if not user32.IsWindowVisible(hwnd) and not user32.IsIconic(hwnd):
+            return True
+        style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        user32.ShowWindow(hwnd, SW_HIDE)
+        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, (style | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW)
+        user32.SetWindowPos(hwnd, None, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE)
+        user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+        user32.SetWindowPos(
+            hwnd, None, -32000, -32000, 0, 0,
+            SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        )
+        return True
+
+    user32.EnumWindows(_enum, 0)
+
+
+class _TaskbarHider:
+    def __init__(self, before_pids):
+        self.before = set(before_pids)
+        self.stop = threading.Event()
+        self.thread = None
+
+    def start(self):
+        if os.name != "nt":
+            return
+        self.thread = threading.Thread(target=self._run, name="hide-renew-browser", daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        while not self.stop.wait(0.15):
+            owned = _expand_pids(_browser_pids() - self.before)
+            _hide_windows_from_taskbar(owned)
+
+    def close(self):
+        self.stop.set()
+        if self.thread is not None:
+            self.thread.join(timeout=1.5)
 
 
 def rplay_renew_via_browser():
@@ -323,12 +450,14 @@ def _rplay_renew_via_browser_locked():
         captured = {"pass": None, "expires": None, "data": None, "check": None,
                     "list_seen": False}
         ctx = None
+        hider = None
         try:
             with sync_playwright() as p:
                 kw = dict(headless=False, locale="ko-KR", timezone_id="Asia/Seoul",
                           no_viewport=True,
                           args=["--window-position=-32000,-32000", "--window-size=1280,800"])
                 launch_err = None
+                before_pids = _browser_pids()
                 for channel in ("chrome", "msedge", None):
                     try:
                         if channel:
@@ -336,13 +465,14 @@ def _rplay_renew_via_browser_locked():
                                 profile, channel=channel, **kw)
                         else:
                             ctx = p.chromium.launch_persistent_context(profile, **kw)
-                        log(f"RPLAY 续期浏览器: {channel or 'chromium'} headless={headless}")
                         break
                     except Exception as e:  # noqa: BLE001
                         launch_err = e
                         ctx = None
                 if ctx is None:
                     raise launch_err or RuntimeError("browser launch failed")
+                hider = _TaskbarHider(before_pids)
+                hider.start()
 
                 def on_response(resp):
                     try:
@@ -411,7 +541,6 @@ def _rplay_renew_via_browser_locked():
                     ctx = None
                     data = rplay_fetch_with_pass(captured["pass"])
                     if data is not None:
-                        log(f"RPLAY 全站直播 {len(data)} 场（浏览器 pass + HTTP）")
                         return data
                     last_err = f"headless={headless} 已拿到 pass 但 HTTP 列表失败"
                     log(f"RPLAY 浏览器续期未成功: {last_err}")
@@ -462,6 +591,8 @@ def _rplay_renew_via_browser_locked():
                     ctx.close()
                 except Exception:
                     pass
+            if hider is not None:
+                hider.close()
         log(f"RPLAY 浏览器续期未成功: {last_err}")
     return None
 
@@ -493,7 +624,6 @@ def maybe_prerenew_pass():
     def _worker():
         global _RENEW_INFLIGHT
         try:
-            log(f"RPLAY pass 剩余 {max(0, int(remain))}s，提前续期")
             rplay_renew_via_browser()
         except Exception as e:  # noqa: BLE001
             log(f"RPLAY 提前续期失败: {e}")
@@ -636,13 +766,22 @@ def mark_notified_today(daily, hit):
     save_daily(daily)
 
 
-def in_watch_window(now=None):
-    now = now or time.localtime()
-    minutes = now.tm_hour * 60 + now.tm_min
-    return (20 * 60 + 45) <= minutes < (23 * 60 + 30)
+def write_watcher_status(interval, profile):
+    payload = {
+        "pid": os.getpid(),
+        "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "run_mode": "24h",
+        "poll_interval_sec": int(interval),
+        "poll_profile": profile,
+    }
+    tmp = WATCHER_STATUS.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(WATCHER_STATUS)
 
 
 LIVE_CACHE = BASE / "live_cache.json"
+WATCHER_STATUS = BASE / "watcher_status.json"
+WATCHER_MUTEX = "Local\\StreamWatchWatcher"
 
 
 def save_live_cache(hits, rplay_ok, twitch_ok):
@@ -695,7 +834,6 @@ def _collect_rplay_hits(watch):
         log("RPLAY 本轮未拿到列表（校验未通过），跳过，不误判下播")
         return hits, False
     by_oid = {w["oid"]: w["name"] for w in watch["rplay"]}
-    log(f"RPLAY 全站直播 {len(streams)} 场")
     for s in streams:
         oid = s.get("creatorOid")
         if oid in by_oid and s.get("streamState") == "live":
@@ -720,7 +858,6 @@ def _collect_twitch_hits(watch):
 
 
 def check_once(watch, daily, notify=True):
-    started = time.perf_counter()
     hits = []
     rplay_ok = False
     twitch_ok = False
@@ -759,41 +896,34 @@ def check_once(watch, daily, notify=True):
                     log(f"TG 发送返回非 ok: {h['name']}")
             except Exception as e:  # noqa: BLE001
                 log(f"TG 发送失败 {h['name']}: {e}")
-        else:
-            mark_notified_today(daily, h)
     try:
         save_live_cache(hits, rplay_ok, twitch_ok)
     except Exception as e:  # noqa: BLE001
         log(f"写入直播缓存失败: {e}")
-    log(f"本轮检查完成 {time.perf_counter() - started:.2f}s "
-        f"rplay_ok={rplay_ok} twitch_ok={twitch_ok} hits={len(hits)}")
+    if not rplay_ok or not twitch_ok:
+        log(f"本轮检查未完整成功 rplay_ok={rplay_ok} twitch_ok={twitch_ok}")
     return hits
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--once", action="store_true", help="只查一轮")
+    ap.add_argument("--no-notify", action="store_true", help="只更新缓存，不发送通知")
     ap.add_argument("--test-tg", action="store_true", help="发一条 TG 测试消息")
-    ap.add_argument("--interval", type=int, default=300)
+    ap.add_argument("--interval", type=int, default=0, help="固定轮询秒数；0 表示按分时段策略")
     args = ap.parse_args()
     watch = json.loads((BASE / "watchlist.json").read_text(encoding="utf-8"))
     if args.test_tg:
         print("TG ok" if tg_send("✅ 开播提醒脚本测试：TG 通道正常") else "TG 失败")
         return
     daily = load_daily()
-    interval = max(60, args.interval)
     if args.once:
-        check_once(watch, daily)
+        check_once(watch, daily, notify=not args.no_notify)
         return
-    if not in_watch_window():
-        log("当前不在 20:45–23:30 监控时段，退出，不轮询")
+    if not acquire_lock(WATCHER_MUTEX):
         return
     maybe_prerenew_pass()
     while True:
-        if not in_watch_window():
-            clear_daily()
-            log("已到 23:30，已清空当日通知记录并退出")
-            return
         try:
             reloaded = json.loads((BASE / "watchlist.json").read_text(encoding="utf-8-sig"))
             if not isinstance(reloaded, dict) or not isinstance(reloaded.get("rplay"), list) or not isinstance(reloaded.get("twitch"), list):
@@ -804,14 +934,10 @@ def main():
         daily = load_daily()
         maybe_prerenew_pass()
         check_once(watch, daily)
-        if not in_watch_window():
-            clear_daily()
-            log("已到 23:30，已清空当日通知记录并退出")
-            return
-        now = time.localtime()
-        end = time.mktime((now.tm_year, now.tm_mon, now.tm_mday, 23, 30, 0, 0, 0, -1))
-        remain = end - time.time()
-        sleep_with_prerenew(max(1, min(interval, remain)))
+        profile = current_poll_profile()
+        interval = max(60, args.interval) if args.interval else current_poll_interval()
+        write_watcher_status(interval, profile if not args.interval else "fixed")
+        sleep_with_prerenew(interval)
 
 
 if __name__ == "__main__":

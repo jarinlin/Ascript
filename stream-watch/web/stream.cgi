@@ -42,6 +42,8 @@ ACTION=""
 OID=""
 LOGIN=""
 LINES=""
+PLATFORM=""
+Q=""
 case "$-" in
   *f*) INITIAL_NOGLOB=0 ;;
   *) INITIAL_NOGLOB=1; set -f ;;
@@ -54,6 +56,8 @@ for kv in $QUERY_STRING; do
     oid=*) OID="${kv#oid=}" ;;
     login=*) LOGIN="${kv#login=}" ;;
     lines=*) LINES="${kv#lines=}" ;;
+    platform=*) PLATFORM="${kv#platform=}" ;;
+    q=*) Q="${kv#q=}" ;;
   esac
 done
 IFS="$OLD_IFS"
@@ -158,6 +162,26 @@ case "$ACTION" in
   watchlist)
     [ "$METHOD" = "GET" ] || fail "方法不允许"
     proxy GET "/api/watchlist"
+    ;;
+  resolve)
+    [ "$METHOD" = "GET" ] || fail "方法不允许"
+    case "$PLATFORM" in
+      rplay|twitch) ;;
+      *) fail "平台无效" ;;
+    esac
+    Q=$(urldecode "$Q")
+    [ -n "$Q" ] || fail "请填写主播链接或 ID"
+    [ "${#Q}" -le 2048 ] || fail "输入过长"
+    CURL_RC=0
+    CODE=$(curl -sS -o "$OUT" -D "$HDR" -w "%{http_code}" --noproxy '*' \
+      --connect-timeout 5 --max-time 20 \
+      -G -H "Authorization: Bearer $TOKEN" \
+      --data-urlencode "platform=$PLATFORM" \
+      --data-urlencode "q=$Q" \
+      "$UP/api/resolve" 2>"$WORK/err")
+    CURL_RC=$?
+    [ -n "$CODE" ] || CODE=000
+    [ "$CURL_RC" -eq 0 ] || CODE=000
     ;;
   notified)
     [ "$METHOD" = "GET" ] || fail "方法不允许"

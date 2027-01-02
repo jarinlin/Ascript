@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-import asyncio
 import hmac
 import json
 import logging
 import os
 import re
-import secrets
+import signal
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -16,6 +15,7 @@ from urllib.parse import urlsplit
 from auth_store import AuthStore
 from config import decrypt_password, load_config, load_env_file
 from speaker import speak
+from speech_queue import QueueFullError, QueueStoppingError, SpeechQueue
 
 MAX_BODY_BYTES = 16 * 1024
 MAX_TEXT_CHARS = 1000
@@ -25,8 +25,6 @@ RATE_LIMIT_MAX_REQUESTS = 10
 RATE_LIMIT_WINDOW_SECONDS = 60.0
 TIMESTAMP_SKEW_SECONDS = 300
 NONCE_TTL_EXTRA_SECONDS = 1
-SPEECH_LOCK_LEASE_SECONDS = 90.0
-SPEAK_LOCK = threading.Lock()
 NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
 TIMESTAMP_RE = re.compile(r"^(0|[1-9][0-9]{0,11})$")
 APP_ID_RE = re.compile(r"^app_[A-Za-z0-9_-]{8,64}$")
@@ -143,7 +141,16 @@ class SpeakHandler(BaseHTTPRequestHandler):
         if route == "/admin/apps":
             self._reply(200, {"ok": True, "apps": store.list_apps()})
             return
-        self._reply(200, {"ok": True, "speech_enabled": store.get_speech_enabled()})
+        speech_queue: SpeechQueue = self.server.speech_queue  # type: ignore[attr-defined]
+        self._reply(
+            200,
+            {
+                "ok": True,
+                "speech_enabled": store.get_speech_enabled(),
+                "queue_size": speech_queue.queue_size,
+                "speaking": speech_queue.speaking,
+            },
+        )
 
     def do_GET(self) -> None:
         self._safe(self._do_get)
@@ -280,53 +287,37 @@ class SpeakHandler(BaseHTTPRequestHandler):
             self._reply(403, {"ok": False, "error": "app_disabled"})
             return
 
-        if not SPEAK_LOCK.acquire(blocking=False):
-            self._reply(503, {"ok": False, "error": "speech_busy"})
+        retry_after = store.allow_rate(
+            app_id,
+            RATE_LIMIT_MAX_REQUESTS,
+            RATE_LIMIT_WINDOW_SECONDS,
+        )
+        if retry_after is not None:
+            self._reply(
+                429,
+                {"ok": False, "error": "rate_limited"},
+                {"Retry-After": str(retry_after)},
+            )
             return
-        owner = secrets.token_urlsafe(18)
-        durable_lock_acquired = False
         try:
-            durable_lock_acquired = store.try_acquire_speech(
-                owner,
-                time.time(),
-                lease_seconds=SPEECH_LOCK_LEASE_SECONDS,
-            )
-            if not durable_lock_acquired:
-                self._reply(503, {"ok": False, "error": "speech_busy"})
-                return
-
-            # Recheck after acquiring the shared lock so a concurrent admin disable takes effect.
-            policy = store.speech_policy(app_id)
-            if policy is None or not policy[0]:
-                self._reply(403, {"ok": False, "error": "speech_disabled"})
-                return
-            if not policy[1]:
-                self._reply(403, {"ok": False, "error": "app_disabled"})
-                return
-
-            retry_after = store.allow_rate(
-                app_id,
-                RATE_LIMIT_MAX_REQUESTS,
-                RATE_LIMIT_WINDOW_SECONDS,
-            )
-            if retry_after is not None:
-                self._reply(
-                    429,
-                    {"ok": False, "error": "rate_limited"},
-                    {"Retry-After": str(retry_after)},
-                )
-                return
-            try:
-                asyncio.run(speak(text, self.server.config))  # type: ignore[attr-defined]
-            except Exception as exc:
-                print(f"Speech request failed ({type(exc).__name__})", flush=True)
-                self._reply(502, {"ok": False, "error": "speech_failed"})
-                return
-            self._reply(200, {"ok": True})
-        finally:
-            if durable_lock_acquired:
-                store.release_speech(owner)
-            SPEAK_LOCK.release()
+            speech_queue: SpeechQueue = self.server.speech_queue  # type: ignore[attr-defined]
+            receipt = speech_queue.enqueue(app_id, text)
+        except QueueFullError:
+            self._reply(503, {"ok": False, "error": "queue_full"})
+            return
+        except QueueStoppingError:
+            self._reply(503, {"ok": False, "error": "queue_stopping"})
+            return
+        self._reply(
+            202,
+            {
+                "ok": True,
+                "queued": True,
+                "queue_id": receipt.queue_id,
+                "queue_position": receipt.queue_position,
+                "queue_size": receipt.queue_size,
+            },
+        )
 
     def _do_delete(self) -> None:
         self._reply(405, {"ok": False, "error": "method_not_allowed"}, {"Allow": "GET, POST, PUT, PATCH"})
@@ -403,17 +394,42 @@ def main() -> None:
         raise SystemExit("config.json port must be between 1 and 65535")
 
     server = BoundedThreadingHTTPServer((host, port), SpeakHandler)
+    speech_queue = SpeechQueue(store, config, speak)
     server.management_token = management_token  # type: ignore[attr-defined]
     server.store = store  # type: ignore[attr-defined]
     server.config = config  # type: ignore[attr-defined]
+    server.speech_queue = speech_queue  # type: ignore[attr-defined]
     print(
         f"mispeaker listening on {host}:{port} "
-        f"(max_connections={MAX_ACTIVE_CONNECTIONS}, idle_timeout={REQUEST_IDLE_TIMEOUT_SECONDS}s)",
+        f"(max_connections={MAX_ACTIVE_CONNECTIONS}, idle_timeout={REQUEST_IDLE_TIMEOUT_SECONDS}s, "
+        f"max_queue_size={speech_queue.max_queue_size})",
         flush=True,
     )
+    shutdown_requested = threading.Event()
+
+    def request_shutdown(_signum: int, _frame: Any) -> None:
+        if shutdown_requested.is_set():
+            return
+        shutdown_requested.set()
+        threading.Thread(
+            target=server.shutdown,
+            name="mispeaker-http-shutdown",
+            daemon=True,
+        ).start()
+
+    previous_handlers: dict[int, Any] = {}
     try:
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            try:
+                previous_handlers[signum] = signal.signal(signum, request_shutdown)
+            except (OSError, ValueError):
+                continue
         server.serve_forever()
-    except KeyboardInterrupt:
-        pass
     finally:
         server.server_close()
+        speech_queue.shutdown()
+        for signum, previous_handler in previous_handlers.items():
+            try:
+                signal.signal(signum, previous_handler)
+            except (OSError, ValueError):
+                pass

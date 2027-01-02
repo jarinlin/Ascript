@@ -75,7 +75,13 @@ GET /admin/settings
 PUT /admin/settings
 ```
 
-`GET` 返回当前状态；`PUT` 请求示例：
+`GET` 返回全局开关和只读队列状态：
+
+```json
+{"ok":true,"speech_enabled":true,"queue_size":0,"speaking":false}
+```
+
+`queue_size` 是等待中的任务数，不含正在播报的任务；`speaking` 表示当前是否有任务正在处理。`PUT` 请求示例：
 
 ```json
 {"speech_enabled":false}
@@ -99,6 +105,35 @@ X-Signature: <64 位小写十六进制 HMAC-SHA256>
 ```json
 {"text":"主服务不可用，已切换到备用线路。"}
 ```
+
+校验通过后，服务将任务放入内存 FIFO 队列并快速返回 `202 Accepted`，不等待小米云播报完成：
+
+```json
+{
+  "ok": true,
+  "queued": true,
+  "queue_id": "q_<随机标识>",
+  "queue_position": 1,
+  "queue_size": 1
+}
+```
+
+`queue_size` 是响应时仍在等待的任务数，不含正在播报的任务；`queue_position` 则把正在播报的任务计入前序位置，因此空闲时第一条为 `1`，有一条正在播报时新任务至少为 `2`。队列默认最多等待 50 条，可通过 `config.json` 的 `max_queue_size` 调整（有效范围 1–1000）；队列已满返回 `503 queue_full`。该请求已通过校验，nonce 与限流记录已消耗，重试时须使用新的 nonce 和签名。
+
+队列只有一个消费者，按 FIFO 串行调用 TTS。消费者执行任务前（包括失败后的重试）会再次检查全局和应用开关；已停用的任务会跳过。TTS 失败后默认等待 2 秒重试一次，仍失败只记录日志并继续下一条。TTS 返回成功后，消费者再等待一段时间，尽量避免下一条截断上一条：`clamp(base + 字符数 × per_char, min, max)`，默认是 `clamp(1.5 + 字符数 × 0.22, 2.0, 15.0)` 秒。可在现有 `config.json` 中追加或调整：
+
+```json
+{
+  "max_queue_size": 50,
+  "speech_retry_delay_seconds": 2.0,
+  "speech_gap_base_seconds": 1.5,
+  "speech_gap_per_char_seconds": 0.22,
+  "speech_gap_min_seconds": 2.0,
+  "speech_gap_max_seconds": 15.0
+}
+```
+
+队列在内存中，进程异常退出或重启时尚未播报的任务会丢失。收到 `SIGINT` / `SIGTERM` 后，服务最多等待 10 秒让队列排空；超时后会放弃剩余等待任务并结束进程。`202` 只表示成功入队，不代表音箱最终完成播报。
 
 ### 签名计算
 
@@ -176,10 +211,10 @@ with urllib.request.urlopen(request, timeout=45) as response:
 | 409 | `replay_detected` | nonce 已使用 |
 | 413 | `body_too_large` / `text_too_long` | 请求体或文本超限 |
 | 429 | `rate_limited` | 此应用超过每分钟 10 次；附带 `Retry-After` 秒数 |
-| 503 | `speech_busy` / `server_busy` | 音箱正在处理另一条播报，或连接数已满 |
-| 502 | `speech_failed` | 已通过 API 校验，但小米云/TTS 调用失败 |
+| 503 | `queue_full` | 等待队列已满；新请求须用新的 nonce 和签名重试 |
+| 503 | `queue_stopping` / `server_busy` | 服务正在关停或 HTTP 连接数已满 |
 
-服务最多同时处理 16 个连接，阻塞请求体读取空闲超时为 5 秒。有效请求的 nonce、防重放记录、每应用限流窗口、全局开关和应用开关保存在 SQLite；单音箱播报锁以短租约方式跨进程协调。播报不会排队。
+服务最多同时处理 16 个连接，阻塞请求体读取空闲超时为 5 秒。有效请求的 nonce、防重放记录、每应用限流窗口、全局开关和应用开关保存在 SQLite。`/speak` 在入队前同步完成鉴权、签名、时间窗、防重放、文本、开关和每应用每分钟 10 次限流检查；实际播报在后台串行完成，失败状态不会回写到已返回的 HTTP 响应。
 
 ## 初始化管理凭据
 

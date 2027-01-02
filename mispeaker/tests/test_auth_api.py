@@ -3,16 +3,17 @@ from __future__ import annotations
 import io
 import json
 import tempfile
+import threading
 import unittest
 from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
 
 from cryptography.fernet import Fernet
 
 import http_api
 from auth_store import AuthStore
+from speech_queue import SpeechQueue
 
 
 class FakeHandler(http_api.SpeakHandler):
@@ -23,8 +24,14 @@ class FakeHandler(http_api.SpeakHandler):
         path: str,
         body: bytes = b"",
         headers: dict[str, str] | None = None,
+        speech_queue: SpeechQueue | None = None,
     ) -> None:
-        self.server = SimpleNamespace(store=store, management_token="test-management-token", config={"test": True})
+        self.server = SimpleNamespace(
+            store=store,
+            management_token="test-management-token",
+            config={"test": True},
+            speech_queue=speech_queue,
+        )
         self.path = path
         self.headers = Message()
         for name, value in (headers or {}).items():
@@ -54,6 +61,13 @@ class AuthApiTests(unittest.TestCase):
         self.store = AuthStore(self.store_key, Path(self.temp_dir.name) / "auth.sqlite3")
         self.app, self.app_key = self.store.register_app("test caller")
         self.speak_calls: list[tuple[str, dict[str, object]]] = []
+        self.speech_queue = SpeechQueue(
+            self.store,
+            {"test": True, "speech_gap_min_seconds": 0, "speech_gap_max_seconds": 0},
+            self.fake_speak,
+            sleep_fn=lambda _seconds: None,
+        )
+        self.addCleanup(self.speech_queue.shutdown)
 
     @staticmethod
     def json_bytes(value: dict[str, object]) -> bytes:
@@ -66,6 +80,7 @@ class AuthApiTests(unittest.TestCase):
         nonce: str = "abcdefghijklmnop",
         timestamp: str | None = None,
         signature: str | None = None,
+        speech_queue: SpeechQueue | None = None,
     ) -> FakeHandler:
         if raw_body is None:
             raw_body = self.json_bytes({"text": "hello"})
@@ -84,18 +99,11 @@ class AuthApiTests(unittest.TestCase):
                 "X-Nonce": nonce,
                 "X-Signature": signature,
             },
+            speech_queue=speech_queue if speech_queue is not None else self.speech_queue,
         )
         return handler
 
-    @staticmethod
-    def run_fake_coroutine(coroutine: object) -> None:
-        try:
-            coroutine.send(None)  # type: ignore[attr-defined]
-        except StopIteration:
-            return
-        raise AssertionError("The fake service unexpectedly suspended")
-
-    async def fake_speak(self, text: str, config: dict[str, object]) -> None:
+    def fake_speak(self, text: str, config: dict[str, object]) -> None:
         self.speak_calls.append((text, config))
 
     def test_management_registers_app_and_only_list_returns_no_key(self) -> None:
@@ -133,17 +141,53 @@ class AuthApiTests(unittest.TestCase):
 
     def test_valid_hmac_speaks_and_exact_replay_is_rejected(self) -> None:
         handler = self.request_speak()
-        with patch.object(http_api, "SPEAK_LOCK", http_api.threading.Lock()), patch.object(
-            http_api, "speak", self.fake_speak
-        ), patch.object(http_api.asyncio, "run", side_effect=self.run_fake_coroutine):
-            handler.do_POST()
-            replay = self.request_speak()
-            replay.do_POST()
-        self.assertEqual(handler.status, 200)
-        self.assertEqual(json.loads(handler.wfile.getvalue()), {"ok": True})
+        handler.do_POST()
+        replay = self.request_speak()
+        replay.do_POST()
+        self.assertTrue(self.speech_queue.wait_until_idle(timeout=1))
+        payload = json.loads(handler.wfile.getvalue())
+        self.assertEqual(handler.status, 202)
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["queued"])
+        self.assertEqual(payload["queue_position"], 1)
+        self.assertEqual(payload["queue_size"], 1)
+        self.assertTrue(payload["queue_id"].startswith("q_"))
         self.assertEqual(replay.status, 409)
         self.assertEqual(json.loads(replay.wfile.getvalue())["error"], "replay_detected")
-        self.assertEqual(self.speak_calls, [("hello", {"test": True})])
+        self.assertEqual(self.speak_calls, [("hello", self.speech_queue.config)])
+
+    def test_queue_full_returns_503(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+
+        def held_speak(_text: str, _config: dict[str, object]) -> None:
+            started.set()
+            release.wait(2)
+
+        queue = SpeechQueue(
+            self.store,
+            {"max_queue_size": 1, "speech_gap_min_seconds": 0, "speech_gap_max_seconds": 0},
+            held_speak,
+            sleep_fn=lambda _seconds: None,
+        )
+        self.addCleanup(queue.shutdown)
+        self.addCleanup(release.set)
+
+        first = self.request_speak(nonce="queuefillnonce001", speech_queue=queue)
+        first.do_POST()
+        self.assertTrue(started.wait(1))
+        second = self.request_speak(nonce="queuefillnonce002", speech_queue=queue)
+        second.do_POST()
+        third = self.request_speak(nonce="queuefillnonce003", speech_queue=queue)
+        third.do_POST()
+
+        self.assertEqual(first.status, 202)
+        self.assertEqual(second.status, 202)
+        self.assertEqual(json.loads(second.wfile.getvalue())["queue_position"], 2)
+        self.assertEqual(third.status, 503)
+        self.assertEqual(json.loads(third.wfile.getvalue())["error"], "queue_full")
+        release.set()
+        self.assertTrue(queue.wait_until_idle(timeout=1))
 
     def test_body_change_invalidates_signature(self) -> None:
         body = self.json_bytes({"text": "hello"})
@@ -204,6 +248,20 @@ class AuthApiTests(unittest.TestCase):
         app_handler.do_PATCH()
         self.assertEqual(app_handler.status, 200)
         self.assertFalse(self.store.list_apps()[0]["enabled"])
+
+    def test_management_settings_reports_queue_state(self) -> None:
+        handler = FakeHandler(
+            self.store,
+            "GET",
+            "/admin/settings",
+            headers={"Authorization": "Bearer test-management-token"},
+            speech_queue=self.speech_queue,
+        )
+        handler.do_GET()
+        payload = json.loads(handler.wfile.getvalue())
+        self.assertEqual(handler.status, 200)
+        self.assertEqual(payload["queue_size"], 0)
+        self.assertFalse(payload["speaking"])
 
     def test_nonce_persists_across_store_reopen(self) -> None:
         now = 1000.0

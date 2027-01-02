@@ -11,8 +11,9 @@ app.py              服务入口
 setup_auth.py       首次 Xiaomi 账号认证与音箱选择
 setup_admin.py      初始化/迁移管理令牌与应用密钥存储
 config.py           环境变量、配置文件与小米密码加解密
-auth_store.py       应用凭据、启播策略、防重放、限流和跨进程播报锁
+auth_store.py       应用凭据、启播策略、防重放与限流状态
 http_api.py         HTTP 路由、HMAC 验证与管理接口
+speech_queue.py     有界内存 FIFO 与单消费者串行播报
 speaker.py          小米云登录与 TTS
 devices.py          Pro 设备筛选
 API.md              接口文档
@@ -62,5 +63,26 @@ python -m unittest discover -s tests -v
 ```
 
 服务默认监听 `0.0.0.0:8898`。对外提供 API 前，应按实际环境设置 HTTPS 反向代理、网络访问限制和读取/连接/速率保护。Linux 后端主机地址尚未配置；本项目不假设其 IP 或域名。
+
+## 串行播报队列
+
+`POST /speak` 在入队前同步完成签名、时间窗、nonce、防重放、文本、全局/单应用开关和每应用每分钟限流校验；通过后立即返回 `202` 和 `queue_id`、`queue_position`、`queue_size`。单个后台消费者按 FIFO 串行调用 TTS。`queue_size` 只计算等待中的任务，不包含正在播报的任务；`queue_position` 会把正在播报的任务计入前序位置。完整字段、签名及错误码见 [API.md](API.md)。
+
+默认最多等待 50 条，队列满时返回 `503 queue_full`。可在现有 `config.json` 中设置下列可选值（不要用此片段覆盖已有配置）：
+
+```json
+{
+  "max_queue_size": 50,
+  "speech_retry_delay_seconds": 2.0,
+  "speech_gap_base_seconds": 1.5,
+  "speech_gap_per_char_seconds": 0.22,
+  "speech_gap_min_seconds": 2.0,
+  "speech_gap_max_seconds": 15.0
+}
+```
+
+TTS 失败后最多重试一次，默认等 2 秒；成功后按 `clamp(1.5 + 字符数 × 0.22, 2.0, 15.0)` 秒等待，避免立即发送下一条导致上一条被截断。消费者执行每条任务及重试前都会复查全局和单应用开关。队列仅保存在内存，进程重启会丢弃尚未播报的任务。收到 `SIGINT` 或 `SIGTERM` 时，服务最多排空队列 10 秒，超时则清空尚在等待的任务并退出。
+
+管理端 `GET /admin/settings` 额外返回只读 `queue_size` 和 `speaking`，用于展示等待数量和当前播报状态。
 
 `requirements.txt` 固定直接依赖，部署使用 `requirements.lock` 固定运行及传递依赖。依赖升级前应复查漏洞公告。`.env`、`config.json`、`.mi.token`、`auth_store.sqlite3*` 均为私有文件，已由 `.gitignore` 排除，不要分享或提交。

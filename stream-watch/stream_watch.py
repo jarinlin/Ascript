@@ -35,7 +35,9 @@ TWITCH_CLIENT_ID = "kimne78kx3ncx6brgo4mv6wki5h1ko"  # Twitch 网页端公开 ID
 PASS_RENEW_AHEAD = 120
 TWITCH_BATCH_SIZE = 10
 TWITCH_BATCH_TIMEOUT = 8
+TWITCH_BATCH_RETRIES = 2
 RPLAY_HTTP_TIMEOUT = 10
+CONN_MAX_IDLE_SEC = 30
 _LOG_LOCK = threading.Lock()
 _BROWSER_LOCK = threading.Lock()
 _RENEW_GUARD = threading.Lock()
@@ -83,17 +85,29 @@ def _header_get(headers, name, default=None):
 
 
 class _ConnPool:
-    def __init__(self, host, maxsize=8):
+    def __init__(self, host, maxsize=8, max_idle=CONN_MAX_IDLE_SEC):
         self.host = host
         self.maxsize = maxsize
+        self.max_idle = max_idle
         self._lock = threading.Lock()
         self._idle = []
 
     def acquire(self, timeout):
+        now = time.time()
         conn = None
+        stale = []
         with self._lock:
-            if self._idle:
-                conn = self._idle.pop()
+            while self._idle:
+                cand, released_at = self._idle.pop()
+                if now - released_at <= self.max_idle:
+                    conn = cand
+                    break
+                stale.append(cand)
+        for old in stale:
+            try:
+                old.close()
+            except Exception:
+                pass
         if conn is None:
             conn = http.client.HTTPSConnection(
                 self.host, timeout=timeout, context=_SSL_CTX)
@@ -104,7 +118,7 @@ class _ConnPool:
     def release(self, conn):
         with self._lock:
             if len(self._idle) < self.maxsize:
-                self._idle.append(conn)
+                self._idle.append((conn, time.time()))
                 return
         try:
             conn.close()
@@ -154,7 +168,7 @@ def http_json(url, data=None, headers=None, timeout=20):
         method = "POST"
     pool = _pool_for(parsed.hostname)
     last_err = None
-    for _attempt in range(2):
+    for _attempt in range(3):
         conn = pool.acquire(timeout)
         try:
             conn.timeout = timeout
@@ -677,7 +691,7 @@ def twitch_live(watch):
     chunks = [watch[start:start + TWITCH_BATCH_SIZE]
               for start in range(0, len(watch), TWITCH_BATCH_SIZE)]
     out = []
-    failed = 0
+    failed_chunks = []
     workers = min(8, len(chunks))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {pool.submit(_twitch_query_chunk, chunk): idx
@@ -687,8 +701,23 @@ def twitch_live(watch):
             try:
                 out.extend(fut.result())
             except Exception as e:  # noqa: BLE001
-                failed += 1
-                log(f"Twitch 批次 {idx + 1}/{len(chunks)} 失败: {e}")
+                failed_chunks.append((idx, chunks[idx], e))
+    failed = 0
+    for idx, chunk, first_err in failed_chunks:
+        last_err = first_err
+        recovered = False
+        for _attempt in range(TWITCH_BATCH_RETRIES):
+            try:
+                out.extend(_twitch_query_chunk(chunk))
+                recovered = True
+                break
+            except Exception as e:  # noqa: BLE001
+                last_err = e
+        if recovered:
+            log(f"Twitch 批次 {idx + 1}/{len(chunks)} 重试成功")
+            continue
+        failed += 1
+        log(f"Twitch 批次 {idx + 1}/{len(chunks)} 失败: {last_err}")
     if failed and failed == len(chunks):
         raise RuntimeError(f"Twitch 全部 {failed} 个批次失败")
     if failed:

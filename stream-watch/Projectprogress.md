@@ -56,3 +56,9 @@
 - 内网页 `http://192.168.1.2/stream.html` 能打开，但 CGI 返回 502。原因是工作电脑上的 watchdog / watcher / API 在 15:24:08 退出后没有再拉起，`18082` 无监听。
 - 已重新启动守护，内网 status / live 恢复。`http://192.168.1.2/stream.html` 可刷新到最新缓存。
 - 计划任务增加每 5 分钟保活触发；守护异常退出时写入 `watchdog.log`。
+
+## 2027-01-02 Twitch 批次偶发断连
+
+- 长驻轮询间隔 15 分钟后，HTTPS keep-alive 连接已被对端关闭，复用时出现 `Remote end closed connection without response`，常见失败 1/4 批次，`twitch_ok=False`。
+- 连接池超过 30 秒的空闲连接直接丢弃；请求失败最多重试 3 次；失败批次再补查。
+- 修复后 18:38 首轮与间隔 15 分钟后的 18:53 轮询均为 `twitch_ok=True`，日志不再出现批次断连。

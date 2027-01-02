@@ -1,0 +1,1511 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#e6effa">
+<title>开播监控 · Jarinwrt</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%2338bdf8'/%3E%3Cstop offset='1' stop-color='%232563eb'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='9' fill='url(%23g)'/%3E%3Ccircle cx='16' cy='16' r='3.5' fill='none' stroke='%23fff' stroke-width='2.2'/%3E%3Cpath d='M9.5 11.5a8.5 8.5 0 0 0 0 9M22.5 11.5a8.5 8.5 0 0 1 0 9' fill='none' stroke='%23fff' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E">
+<style>
+  :root {
+    --ink: #0f1b2d;
+    --ink-soft: #4e627d;
+    --ink-muted: #7b90ab;
+    --rim: rgba(255, 255, 255, 0.88);
+    --rim-soft: rgba(255, 255, 255, 0.65);
+    --glass-bar: rgba(255, 255, 255, 0.78);
+    --glass-card: linear-gradient(155deg, rgba(255, 255, 255, 0.87) 0%, rgba(245, 250, 255, 0.69) 100%);
+    --glass-pill: rgba(255, 255, 255, 0.82);
+    --shadow-win: 0 32px 72px -20px rgba(20, 48, 88, 0.24), inset 0 1.5px 0 rgba(255, 255, 255, 0.94);
+    --shadow-card: 0 0 0 1px rgba(116, 151, 190, 0.10), 0 10px 26px -10px rgba(24, 54, 96, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.96);
+    --blue: #2563eb;
+    --on: #10b981;
+    --off: #94a3b8;
+    --warn: #d97706;
+    --bad: #dc2626;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  }
+
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; min-height: 100%; }
+  [hidden] { display: none !important; }
+
+  body {
+    color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    background: #e6effa url("/luci-static/argon/img/glacier-bg.jpg") center / cover fixed no-repeat;
+    -webkit-font-smoothing: antialiased;
+    overflow-x: hidden;
+  }
+
+  body::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    z-index: 0;
+    pointer-events: none;
+    background:
+      radial-gradient(60% 50% at 15% 10%, rgba(255, 255, 255, 0.44), transparent 70%),
+      radial-gradient(50% 45% at 88% 18%, rgba(190, 222, 255, 0.30), transparent 68%),
+      radial-gradient(55% 45% at 50% 96%, rgba(226, 236, 255, 0.32), transparent 72%);
+  }
+
+  button, input { font-family: inherit; }
+  button:focus-visible, a:focus-visible, input:focus-visible {
+    outline: 2px solid rgba(37, 99, 235, 0.42);
+    outline-offset: 1px;
+  }
+
+  /* ---------- Shell & Topbar ---------- */
+  .shell {
+    position: relative;
+    z-index: 1;
+    min-height: 100dvh;
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 12;
+    flex: none;
+    min-height: 54px;
+    padding: 8px 20px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    background: var(--glass-bar);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.96);
+    box-shadow: 0 2px 14px rgba(30, 66, 110, 0.06);
+    backdrop-filter: blur(20px) saturate(165%);
+    -webkit-backdrop-filter: blur(20px) saturate(165%);
+  }
+
+  .back-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    color: var(--ink-soft);
+    text-decoration: none;
+    font-size: 13px;
+    font-weight: 600;
+    padding: 4px 14px 4px 4px;
+    border-right: 1px solid #d0ddeb;
+    white-space: nowrap;
+    transition: color 0.16s ease;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .back-link:hover { color: var(--ink); }
+
+  .brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    min-width: 0;
+  }
+
+  .logo-badge {
+    width: 28px;
+    height: 28px;
+    border-radius: 9px;
+    flex: none;
+    display: grid;
+    place-items: center;
+    color: #fff;
+    background: linear-gradient(145deg, #38bdf8, #2563eb);
+    box-shadow: 0 4px 12px rgba(37, 99, 235, 0.28);
+  }
+
+  .topbar h1 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 750;
+    letter-spacing: -0.02em;
+    white-space: nowrap;
+  }
+
+  .sub-note {
+    font-size: 12px;
+    color: var(--ink-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .top-right {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    flex: none;
+  }
+
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 600;
+    background: rgba(255, 255, 255, 0.78);
+    border: 1px solid rgba(203, 218, 236, 0.9);
+    color: var(--ink-soft);
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+  .chip.ok { background: rgba(16, 185, 129, 0.12); border-color: rgba(16, 185, 129, 0.26); color: #047857; }
+  .chip.warn { background: rgba(217, 119, 6, 0.12); border-color: rgba(217, 119, 6, 0.28); color: #b45309; }
+  .chip.bad { background: rgba(220, 38, 38, 0.10); border-color: rgba(220, 38, 38, 0.26); color: #b91c1c; }
+
+  .summary-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 5px 12px;
+    border-radius: 999px;
+    background: var(--glass-pill);
+    border: 1px solid rgba(203, 218, 236, 0.92);
+    color: var(--ink-soft);
+    font-size: 12px;
+    font-weight: 650;
+    white-space: nowrap;
+  }
+  .summary-pill.online {
+    background: rgba(232, 247, 240, 0.92);
+    border-color: rgba(16, 185, 129, 0.26);
+    color: #067655;
+  }
+  .summary-pill.warn {
+    background: rgba(254, 243, 199, 0.88);
+    border-color: rgba(217, 119, 6, 0.28);
+    color: #92400e;
+  }
+  .summary-pill.bad {
+    background: rgba(254, 226, 226, 0.90);
+    border-color: rgba(220, 38, 38, 0.28);
+    color: #991b1b;
+  }
+
+  .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--off);
+    flex: none;
+    display: inline-block;
+  }
+  .dot.online { background: var(--on); box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.18); }
+  .dot.warn { background: var(--warn); box-shadow: 0 0 0 3px rgba(217, 119, 6, 0.16); }
+  .dot.bad { background: var(--bad); box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.16); }
+
+  .icon-btn {
+    appearance: none;
+    width: 34px;
+    height: 34px;
+    border-radius: 10px;
+    border: 1px solid rgba(203, 218, 236, 0.95);
+    background: rgba(255, 255, 255, 0.86);
+    color: var(--ink-soft);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease, transform 0.14s ease;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .icon-btn:hover:not(:disabled) { background: #eff5ff; border-color: #c2d6f0; color: var(--blue); }
+  .icon-btn:active:not(:disabled) { transform: scale(0.95); }
+  .icon-btn:disabled { opacity: 0.5; cursor: default; }
+  .icon-btn.spin svg { animation: spin 0.9s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  /* ---------- Banner ---------- */
+  .banner {
+    display: none;
+    margin: 12px 16px 0;
+    padding: 10px 14px;
+    border-radius: 14px;
+    background: rgba(254, 226, 226, 0.90);
+    border: 1px solid rgba(220, 38, 38, 0.30);
+    color: #991b1b;
+    font-size: 13px;
+    line-height: 1.45;
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+  }
+  .banner.show { display: block; }
+
+  /* ---------- Workspace Grid (Desktop 3-col Workbench) ---------- */
+  .grid {
+    flex: 1;
+    width: 100%;
+    padding: 16px;
+    display: grid;
+    grid-template-columns: 300px minmax(0, 1fr) 374px;
+    gap: 14px;
+  }
+
+  .col {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    min-width: 0;
+    min-height: 0;
+  }
+
+  @media (min-width: 1024px) {
+    html, body { height: 100%; overflow: hidden; }
+    .shell { height: 100dvh; overflow: hidden; }
+    .grid { min-height: 0; overflow: hidden; }
+    .card-grow { flex: 1; min-height: 0; }
+    .card-fixed { flex: none; }
+  }
+
+  @media (min-width: 1560px) {
+    .grid { grid-template-columns: 320px minmax(0, 1fr) 410px; gap: 16px; padding: 18px 20px; }
+  }
+
+  /* ---------- Glass Card ---------- */
+  .card {
+    background: var(--glass-card);
+    border: 1px solid var(--rim);
+    border-radius: 18px;
+    box-shadow: var(--shadow-card);
+    backdrop-filter: blur(20px) saturate(160%);
+    -webkit-backdrop-filter: blur(20px) saturate(160%);
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    padding: 15px 16px;
+  }
+
+  .card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 12px;
+    flex: none;
+    flex-wrap: wrap;
+  }
+
+  .card-title {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--ink);
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .card-sub {
+    font-size: 11.5px;
+    color: var(--ink-muted);
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .chip-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  /* ---------- KPI Status ---------- */
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+
+  .kpi {
+    background: rgba(255, 255, 255, 0.70);
+    border: 1px solid rgba(220, 232, 246, 0.95);
+    border-radius: 12px;
+    padding: 10px 11px;
+    min-width: 0;
+  }
+  .kpi .k { font-size: 11px; color: var(--ink-muted); }
+  .kpi .v {
+    margin-top: 4px;
+    font-size: 15px;
+    font-weight: 750;
+    color: var(--ink);
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+  }
+  .kpi .v.ok { color: #047857; }
+  .kpi .v.warn { color: #b45309; }
+  .kpi .s {
+    margin-top: 2px;
+    font-size: 10.5px;
+    color: var(--ink-soft);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* ---------- Buttons ---------- */
+  .btn-primary {
+    appearance: none;
+    border: 0;
+    border-radius: 11px;
+    background: linear-gradient(145deg, #3b82f6, #2563eb);
+    color: #fff;
+    font-size: 13px;
+    font-weight: 650;
+    padding: 9px 14px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    cursor: pointer;
+    box-shadow: 0 6px 16px -6px rgba(37, 99, 235, 0.55);
+    white-space: nowrap;
+    transition: filter 0.16s ease, transform 0.14s ease, opacity 0.16s ease;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .btn-primary:hover:not(:disabled) { filter: brightness(1.05); }
+  .btn-primary:active:not(:disabled) { transform: scale(0.985); }
+  .btn-primary:disabled { opacity: 0.52; cursor: default; }
+
+  .btn-sec {
+    appearance: none;
+    border: 1px solid rgba(203, 218, 236, 0.95);
+    background: rgba(255, 255, 255, 0.84);
+    color: var(--ink-soft);
+    border-radius: 9px;
+    padding: 5px 10px;
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+    transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .btn-sec:hover:not(:disabled) { background: #eff5ff; border-color: #c2d6f0; color: var(--blue); }
+  .btn-sec.danger { color: #be123c; border-color: rgba(244, 63, 94, 0.25); background: rgba(255, 241, 242, 0.76); }
+  .btn-sec.danger:hover:not(:disabled) { background: #ffe4e6; border-color: rgba(244, 63, 94, 0.42); color: #9f1239; }
+  .btn-sec:disabled { opacity: 0.5; cursor: default; }
+
+  .toast {
+    min-height: 18px;
+    margin-top: 8px;
+    font-size: 12px;
+    color: var(--blue);
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+  }
+  .toast.bad { color: #b91c1c; }
+  .toast:empty { min-height: 0; margin-top: 0; }
+
+  /* ---------- Live Cards ---------- */
+  .live-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    max-height: 290px;
+    overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: rgba(130, 153, 180, 0.35) transparent;
+  }
+
+  .live-card {
+    min-width: 0;
+    overflow: hidden;
+    background: linear-gradient(150deg, rgba(255, 255, 255, 0.94), rgba(236, 253, 245, 0.74));
+    border: 1px solid rgba(16, 185, 129, 0.32);
+    border-radius: 14px;
+    padding: 12px 13px;
+    box-shadow: 0 6px 18px -10px rgba(16, 185, 129, 0.24), inset 0 1px 0 #fff;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+
+  .live-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .live-who {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+  }
+
+  .plat {
+    font-size: 10px;
+    font-weight: 750;
+    letter-spacing: 0.03em;
+    padding: 2px 7px;
+    border-radius: 6px;
+    white-space: nowrap;
+    flex: none;
+  }
+  .plat.rplay { background: rgba(37, 99, 235, 0.12); color: #1d4ed8; }
+  .plat.twitch { background: rgba(124, 58, 237, 0.12); color: #6d28d9; }
+
+  .live-name {
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .live-alias {
+    font-size: 11.5px;
+    color: var(--ink-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .viewers {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: rgba(16, 185, 129, 0.14);
+    color: #047857;
+    font-size: 11.5px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    flex: none;
+  }
+
+  .vdot { width: 6px; height: 6px; border-radius: 50%; background: #10b981; }
+
+  .live-title {
+    font-size: 12.5px;
+    color: var(--ink-soft);
+    line-height: 1.45;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+  }
+
+  .live-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-top: auto;
+    padding-top: 2px;
+  }
+
+  .oid {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    color: var(--ink-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+
+  .open-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11.5px;
+    font-weight: 650;
+    color: #2563eb;
+    text-decoration: none;
+    padding: 4px 9px;
+    border-radius: 8px;
+    background: rgba(37, 99, 235, 0.10);
+    white-space: nowrap;
+    flex: none;
+    transition: background 0.15s ease;
+  }
+  .open-btn:hover { background: rgba(37, 99, 235, 0.18); }
+
+  /* ---------- Watchlist ---------- */
+  .seg-tabs {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 3px;
+    padding: 3px;
+    border-radius: 11px;
+    background: rgba(219, 232, 248, 0.68);
+    margin-bottom: 10px;
+    flex: none;
+  }
+
+  .seg-tab {
+    appearance: none;
+    border: 0;
+    background: transparent;
+    border-radius: 8px;
+    padding: 7px 10px;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--ink-soft);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    transition: background 0.15s ease, color 0.15s ease;
+  }
+  .seg-tab[aria-selected="true"] {
+    background: #fff;
+    color: var(--blue);
+    font-weight: 700;
+    box-shadow: 0 2px 6px rgba(24, 54, 96, 0.10);
+  }
+
+  .seg-cnt {
+    font-size: 10.5px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: rgba(78, 98, 125, 0.12);
+    color: var(--ink-soft);
+    font-variant-numeric: tabular-nums;
+  }
+  .seg-tab[aria-selected="true"] .seg-cnt {
+    background: rgba(37, 99, 235, 0.12);
+    color: var(--blue);
+  }
+
+  .search-wrap {
+    position: relative;
+    margin-bottom: 8px;
+    flex: none;
+  }
+  .search-wrap svg {
+    position: absolute;
+    left: 10px;
+    top: 50%;
+    transform: translateY(-50%);
+    color: var(--ink-muted);
+    pointer-events: none;
+  }
+
+  .inp {
+    width: 100%;
+    height: 35px;
+    border: 1px solid rgba(196, 212, 232, 0.92);
+    background: rgba(255, 255, 255, 0.88);
+    border-radius: 10px;
+    padding: 0 10px;
+    font-size: 13px;
+    color: var(--ink);
+  }
+  .search-wrap .inp { padding-left: 32px; }
+
+  .add-box {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    padding: 10px;
+    border-radius: 12px;
+    margin-bottom: 10px;
+    flex: none;
+    background: rgba(235, 244, 255, 0.56);
+    border: 1px solid rgba(255, 255, 255, 0.90);
+  }
+  .add-row {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 7px;
+  }
+
+  .scroll-list {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-right: 2px;
+    scrollbar-width: thin;
+    scrollbar-color: rgba(130, 153, 180, 0.35) transparent;
+  }
+
+  .w-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 11px;
+    background: rgba(255, 255, 255, 0.70);
+    border: 1px solid rgba(255, 255, 255, 0.92);
+  }
+  .w-info { min-width: 0; flex: 1; }
+  .w-name {
+    font-size: 13px;
+    font-weight: 650;
+    color: var(--ink);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    overflow-wrap: anywhere;
+  }
+  .mini-live {
+    font-size: 10px;
+    font-weight: 700;
+    color: #047857;
+    background: rgba(16, 185, 129, 0.16);
+    padding: 1px 6px;
+    border-radius: 999px;
+  }
+  .w-id {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    color: var(--ink-muted);
+    margin-top: 2px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .btn-del {
+    appearance: none;
+    border: 1px solid rgba(244, 63, 94, 0.24);
+    background: rgba(255, 241, 242, 0.72);
+    color: #be123c;
+    border-radius: 8px;
+    padding: 5px 8px;
+    font-size: 11.5px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    cursor: pointer;
+    flex: none;
+    transition: background 0.15s ease;
+  }
+  .btn-del:hover { background: #ffe4e6; }
+
+  /* ---------- Notified ---------- */
+  .n-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 11px;
+    background: rgba(255, 255, 255, 0.68);
+    border: 1px solid rgba(255, 255, 255, 0.90);
+  }
+  .n-info { min-width: 0; flex: 1; }
+  .n-name { font-size: 12.5px; font-weight: 650; color: var(--ink); overflow-wrap: anywhere; }
+  .n-id {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    color: var(--ink-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .n-tag {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: #047857;
+    background: rgba(16, 185, 129, 0.12);
+    padding: 2px 7px;
+    border-radius: 999px;
+    white-space: nowrap;
+    flex: none;
+  }
+
+  /* ---------- Logs ---------- */
+  .log-box {
+    flex: 1;
+    min-height: 160px;
+    overflow-y: auto;
+    background: rgba(255, 255, 255, 0.52);
+    border: 1px solid rgba(255, 255, 255, 0.80);
+    border-radius: 12px;
+    padding: 6px 10px;
+    font-size: 12px;
+    line-height: 1.5;
+    scrollbar-width: thin;
+    scrollbar-color: rgba(130, 153, 180, 0.35) transparent;
+  }
+  .log-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 5px 0;
+    border-bottom: 1px solid rgba(210, 224, 240, 0.58);
+  }
+  .log-row:last-child { border-bottom: 0; }
+  .log-row time {
+    flex: none;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--ink-muted);
+    line-height: 18px;
+  }
+  .lv {
+    flex: none;
+    min-width: 40px;
+    text-align: center;
+    font-size: 9.5px;
+    font-weight: 700;
+    border-radius: 5px;
+    padding: 1px 5px;
+    line-height: 16px;
+  }
+  .lv.ok { background: #e5f5ed; color: #047857; }
+  .lv.info { background: #ebf2fd; color: #2563eb; }
+  .lv.warn { background: #fff3d9; color: #b45309; }
+  .lv.bad { background: #ffebee; color: #c43d4b; }
+  .lmsg { color: #334a63; min-width: 0; overflow-wrap: anywhere; }
+
+  .empty {
+    font-size: 12.5px;
+    color: var(--ink-muted);
+    padding: 14px 4px;
+    text-align: center;
+  }
+
+  /* ---------- Modal ---------- */
+  .modal-mask {
+    display: none;
+    position: fixed;
+    inset: 0;
+    z-index: 30;
+    background: rgba(15, 27, 45, 0.30);
+    backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+  }
+  .modal-mask.show { display: flex; }
+
+  .modal {
+    width: min(420px, 100%);
+    background: linear-gradient(155deg, rgba(255, 255, 255, 0.96), rgba(240, 248, 255, 0.92));
+    border: 1px solid var(--rim);
+    border-radius: 20px;
+    padding: 18px 20px;
+    box-shadow: var(--shadow-win);
+  }
+  .modal-title {
+    margin: 0 0 8px;
+    font-size: 15px;
+    font-weight: 700;
+    color: var(--ink);
+  }
+  .modal p {
+    margin: 0 0 16px;
+    font-size: 13.5px;
+    color: var(--ink-soft);
+    line-height: 1.55;
+    overflow-wrap: anywhere;
+  }
+  .modal-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+
+  /* ---------- Tablet & Mobile Responsive ---------- */
+  @media (max-width: 1023px) {
+    body { background-attachment: scroll; }
+    .sub-note { display: none; }
+    .grid {
+      grid-template-columns: 1fr;
+      padding: 12px;
+      gap: 12px;
+    }
+    .col { display: contents; }
+    #card-status { order: 1; }
+    #card-live { order: 2; }
+    #card-watch { order: 3; }
+    #card-notified { order: 4; }
+    #card-logs { order: 5; }
+    .live-grid { max-height: none; }
+    .scroll-list { max-height: 420px; }
+    .log-box { max-height: 300px; }
+  }
+
+  @media (max-width: 640px) {
+    .topbar {
+      padding: max(8px, env(safe-area-inset-top)) 12px 8px;
+      gap: 8px;
+    }
+    .back-link {
+      padding: 4px 8px 4px 0;
+      font-size: 12.5px;
+    }
+    .topbar h1 { font-size: 15px; }
+    #cache-chip { display: none; }
+    .summary-pill { padding: 4px 9px; font-size: 11.5px; }
+    .grid {
+      padding: 10px 10px max(16px, env(safe-area-inset-bottom));
+      gap: 10px;
+    }
+    .card { padding: 13px 12px; border-radius: 16px; }
+    .live-grid { grid-template-columns: 1fr; }
+    .add-row { grid-template-columns: 1fr; }
+    .log-row { gap: 6px; font-size: 11.5px; }
+    .log-row time { font-size: 10px; }
+  }
+</style>
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <a class="back-link" href="/manage.html">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
+        <span>返回主页</span>
+      </a>
+      <div class="brand">
+        <span class="logo-badge" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.2"/><path d="M5.2 8.2a8.2 8.2 0 0 1 0 7.6M18.8 8.2a8.2 8.2 0 0 0 0 7.6"/><path d="M2.8 5.6a12 12 0 0 1 0 12.8M21.2 5.6a12 12 0 0 0 0 12.8"/></svg>
+        </span>
+        <h1>开播监控</h1>
+        <span class="sub-note">RPLAY / Twitch 缓存与通知控台</span>
+      </div>
+      <div class="top-right">
+        <span class="chip" id="cache-chip">缓存读取中</span>
+        <span class="summary-pill" id="sum-pill"><span class="dot" id="sum-dot"></span><span id="sum-text">连接中</span></span>
+        <button class="icon-btn" id="btn-refresh" type="button" title="重新读取页面数据（不查询平台）" aria-label="刷新页面数据">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <div id="banner" class="banner" role="alert"></div>
+
+    <main class="grid">
+      <!-- Left Column: Status + Notified -->
+      <div class="col">
+        <section class="card card-fixed" id="card-status">
+          <div class="card-head">
+            <h2 class="card-title">运行状态</h2>
+            <span class="card-sub" id="updatedAt">-</span>
+          </div>
+          <div class="kpi-grid">
+            <div class="kpi">
+              <div class="k">监控任务</div>
+              <div class="v" id="stTask">-</div>
+              <div class="s" id="stTaskSub">StreamWatch</div>
+            </div>
+            <div class="kpi">
+              <div class="k">监控时段</div>
+              <div class="v" id="stWindow">20:45–23:30</div>
+              <div class="s" id="stWindowSub">-</div>
+            </div>
+            <div class="kpi">
+              <div class="k">上次轮询</div>
+              <div class="v" id="stPoll">-</div>
+              <div class="s" id="stPollSub">日志最新记录</div>
+            </div>
+            <div class="kpi">
+              <div class="k">关注人数</div>
+              <div class="v" id="stCount">-</div>
+              <div class="s" id="stCountSub">共 0 位主播</div>
+            </div>
+          </div>
+          <button class="btn-primary" id="btn-check" type="button">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+            <span id="btn-check-label">立即检查一次（刷新缓存并通知）</span>
+          </button>
+          <div class="toast" id="toast" role="status" aria-live="polite"></div>
+        </section>
+
+        <section class="card card-grow" id="card-notified">
+          <div class="card-head">
+            <h2 class="card-title">当日通知记录 <span class="card-sub" id="noteMeta">0 条</span></h2>
+            <button class="btn-sec danger" id="btn-clear" type="button">清空今日记录</button>
+          </div>
+          <div class="scroll-list" id="noteList"><div class="empty">正在读取今日通知记录…</div></div>
+        </section>
+      </div>
+
+      <!-- Center Column: Live Now + Realtime Logs -->
+      <div class="col">
+        <section class="card card-fixed" id="card-live">
+          <div class="card-head">
+            <h2 class="card-title">当前在播 <span class="chip" id="liveCountChip">读取中</span></h2>
+            <div class="chip-group">
+              <span class="chip" id="rplayOkChip">RPLAY -</span>
+              <span class="chip" id="twitchOkChip">Twitch -</span>
+              <span class="card-sub" id="liveMeta"></span>
+            </div>
+          </div>
+          <div class="live-grid" id="liveList"><div class="empty" style="grid-column:1/-1;">正在读取在播缓存…</div></div>
+        </section>
+
+        <section class="card card-grow" id="card-logs">
+          <div class="card-head">
+            <h2 class="card-title">实时日志 <span class="card-sub" id="logMeta">最近 100 行</span></h2>
+            <button class="btn-sec" id="btn-logs" type="button">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+              <span>刷新日志</span>
+            </button>
+          </div>
+          <div class="log-box" id="logBox"><div class="empty">正在读取日志…</div></div>
+        </section>
+      </div>
+
+      <!-- Right Column: Watchlist Management -->
+      <div class="col">
+        <section class="card card-grow" id="card-watch">
+          <div class="card-head">
+            <h2 class="card-title">主播管理</h2>
+            <span class="card-sub" id="watchMeta">RPLAY 0 · Twitch 0</span>
+          </div>
+          <div class="seg-tabs" role="tablist">
+            <button class="seg-tab" type="button" id="tab-rplay" role="tab" aria-selected="true">RPLAY <span class="seg-cnt" id="cnt-rplay">0</span></button>
+            <button class="seg-tab" type="button" id="tab-twitch" role="tab" aria-selected="false">Twitch <span class="seg-cnt" id="cnt-twitch">0</span></button>
+          </div>
+          <div class="search-wrap">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            <input class="inp" type="text" id="search" placeholder="搜索名称或 ID…" autocomplete="off">
+          </div>
+          <div class="add-box">
+            <div class="add-row">
+              <input class="inp" type="text" id="add-id" placeholder="oid 或直播链接" autocomplete="off">
+              <input class="inp" type="text" id="add-name" placeholder="显示名称" autocomplete="off">
+            </div>
+            <button class="btn-primary" id="btn-add" type="button" style="height:34px; padding:0 12px;">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+              <span>新增主播</span>
+            </button>
+          </div>
+          <div class="scroll-list" id="watchList"><div class="empty">正在读取关注列表…</div></div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <div class="modal-mask" id="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title" aria-describedby="modal-text">
+    <div class="modal">
+      <h3 class="modal-title" id="modal-title">请确认操作</h3>
+      <p id="modal-text"></p>
+      <div class="modal-actions">
+        <button class="btn-sec" id="modal-cancel" type="button">取消</button>
+        <button class="btn-primary" id="modal-ok" type="button">确认</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      var AUTO_REFRESH_MS = 30000;
+      var state = {
+        tab: "rplay",
+        watch: { rplay: [], twitch: [] },
+        notified: { date: "", rplay: [], twitch: [] },
+        live: { cached: true, cached_at: "", rplay_ok: false, twitch_ok: false, rplay: [], twitch: [] },
+        liveIds: { rplay: {}, twitch: {} },
+        checking: false,
+        loading: false,
+        loadPromise: null,
+        pending: null
+      };
+
+      function $(id) { return document.getElementById(id); }
+
+      function escapeHtml(s) {
+        return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
+          return ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c];
+        });
+      }
+
+      function toast(msg, bad) {
+        var el = $("toast");
+        el.textContent = msg || "";
+        el.className = bad ? "toast bad" : "toast";
+      }
+
+      function banner(msg) {
+        var el = $("banner");
+        if (!msg) { el.className = "banner"; el.textContent = ""; return; }
+        el.textContent = msg;
+        el.className = "banner show";
+      }
+
+      function setSummary(kind, text) {
+        $("sum-dot").className = "dot" + (kind ? " " + kind : "");
+        $("sum-pill").className = "summary-pill" + (kind ? " " + kind : "");
+        $("sum-text").textContent = text;
+      }
+
+      function responseLooksLikeLogin(r) {
+        if (!r) return false;
+        if (r.type === "opaqueredirect" || r.status === 0) return true;
+        if (r.status >= 300 && r.status < 400) return true;
+        if (r.status === 401 || r.status === 403) return true;
+        var ct = (r.headers && r.headers.get("content-type") || "").toLowerCase();
+        return ct.indexOf("text/html") !== -1;
+      }
+
+      async function streamFetch(url, opts) {
+        var options = Object.assign({}, opts || {}, {
+          redirect: "manual",
+          credentials: "same-origin",
+          cache: "no-store"
+        });
+        var r = await fetch(url, options);
+        if (responseLooksLikeLogin(r)) throw new Error("访问认证已过期，请刷新页面重新验证");
+        return r;
+      }
+
+      async function readJson(r) {
+        var text = await r.text();
+        var data = null;
+        try { data = text ? JSON.parse(text) : null; } catch (_) { data = null; }
+        if (!r.ok || (data && data.ok === false)) {
+          var detail = data && (data.error || data.message);
+          throw new Error(detail ? detail : (text || ("HTTP " + r.status)));
+        }
+        if (!data) throw new Error("返回内容不是 JSON");
+        return data;
+      }
+
+      async function apiGet(action, extra) {
+        var q = "/cgi-bin/stream?action=" + encodeURIComponent(action) + "&_=" + Date.now();
+        if (extra) q += extra;
+        return readJson(await streamFetch(q));
+      }
+
+      async function apiPost(action, body, extra) {
+        var q = "/cgi-bin/stream?action=" + encodeURIComponent(action) + "&_=" + Date.now();
+        if (extra) q += extra;
+        return readJson(await streamFetch(q, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body || {})
+        }));
+      }
+
+      function ask(title, text) {
+        return new Promise(function (resolve) {
+          state.pending = resolve;
+          $("modal-title").textContent = title || "请确认操作";
+          $("modal-text").textContent = text;
+          $("modal").className = "modal-mask show";
+        });
+      }
+
+      function closeAsk(ok) {
+        $("modal").className = "modal-mask";
+        if (state.pending) state.pending(!!ok);
+        state.pending = null;
+      }
+
+      function parsePollTime(line) {
+        var m = /^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]/.exec(line || "");
+        return m ? m[1] : "";
+      }
+
+      function shortTime(ts) {
+        if (!ts) return "-";
+        var parts = String(ts).split(" ");
+        return parts.length > 1 ? parts[1] : ts;
+      }
+
+      function formatNum(n) {
+        var num = Number(n);
+        if (!isFinite(num)) return "-";
+        return num.toLocaleString("zh-CN");
+      }
+
+      function safeUrl(u) {
+        if (typeof u !== "string") return "";
+        return /^https?:\/\//i.test(u.trim()) ? u.trim() : "";
+      }
+
+      function nameOfRplay(oid) {
+        var hit = (state.watch.rplay || []).find(function (x) { return x.oid === oid; });
+        return hit ? hit.name : oid;
+      }
+
+      function nameOfTwitch(login) {
+        var key = String(login || "").toLowerCase();
+        var hit = (state.watch.twitch || []).find(function (x) { return String(x.login || "").toLowerCase() === key; });
+        return hit ? hit.name : login;
+      }
+
+      function renderLive() {
+        var d = state.live || {};
+        var rList = Array.isArray(d.rplay) ? d.rplay : [];
+        var tList = Array.isArray(d.twitch) ? d.twitch : [];
+        var all = rList.concat(tList);
+
+        state.liveIds = { rplay: {}, twitch: {} };
+        rList.forEach(function (it) { if (it && it.oid) state.liveIds.rplay[it.oid] = true; });
+        tList.forEach(function (it) { if (it && it.login) state.liveIds.twitch[String(it.login).toLowerCase()] = true; });
+
+        var cTime = d.cached_at ? shortTime(d.cached_at) : "";
+        $("cache-chip").textContent = cTime ? ("缓存 " + cTime) : "暂无缓存";
+        $("liveMeta").textContent = d.cached_at ? ("缓存 " + d.cached_at) : "尚无缓存记录";
+
+        var rChip = $("rplayOkChip");
+        rChip.textContent = d.cached_at ? (d.rplay_ok ? "RPLAY 正常" : "RPLAY 未就绪") : "RPLAY -";
+        rChip.className = "chip" + (d.cached_at ? (d.rplay_ok ? " ok" : " warn") : "");
+
+        var tChip = $("twitchOkChip");
+        tChip.textContent = d.cached_at ? (d.twitch_ok ? "Twitch 正常" : "Twitch 未就绪") : "Twitch -";
+        tChip.className = "chip" + (d.cached_at ? (d.twitch_ok ? " ok" : " warn") : "");
+
+        var cntChip = $("liveCountChip");
+        cntChip.textContent = all.length ? (all.length + " 位在播") : "0 位在播";
+        cntChip.className = "chip" + (all.length ? " ok" : "");
+
+        if (!all.length) {
+          $("liveList").innerHTML = '<div class="empty" style="grid-column:1/-1;">' +
+            (d.cached_at ? "当前缓存中没有关注中的在播主播" : "尚无在播缓存，可点击「立即检查一次」生成缓存") +
+            "</div>";
+          return;
+        }
+
+        $("liveList").innerHTML = all.map(function (it) {
+          var isTwitch = String(it.platform || "").toLowerCase() === "twitch" || (!!it.login && !it.oid);
+          var platLabel = isTwitch ? "Twitch" : "RPLAY";
+          var platCls = isTwitch ? "twitch" : "rplay";
+          var displayName = it.name || it.live_name || it.app_name || it.login || it.oid || "-";
+          var alias = (it.app_name && it.app_name !== displayName) ? it.app_name :
+                      ((it.live_name && it.live_name !== displayName) ? it.live_name : "");
+          var idLine = isTwitch ? ("login · " + (it.login || "-")) : ("oid · " + (it.oid || "-"));
+          var href = safeUrl(it.url);
+          var linkHtml = href
+            ? '<a class="open-btn" href="' + escapeHtml(href) + '" target="_blank" rel="noopener noreferrer">进入直播间 ' +
+              '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg></a>'
+            : "";
+
+          return '<div class="live-card">' +
+            '<div class="live-top">' +
+              '<div class="live-who">' +
+                '<span class="plat ' + platCls + '">' + platLabel + '</span>' +
+                '<span class="live-name">' + escapeHtml(displayName) + '</span>' +
+                (alias ? '<span class="live-alias">' + escapeHtml(alias) + '</span>' : '') +
+              '</div>' +
+              '<span class="viewers"><span class="vdot"></span>' + escapeHtml(formatNum(it.viewers)) + ' 人</span>' +
+            '</div>' +
+            '<div class="live-title">' + escapeHtml(it.title || "无标题") + '</div>' +
+            '<div class="live-foot">' +
+              '<span class="oid">' + escapeHtml(idLine) + '</span>' +
+              linkHtml +
+            '</div>' +
+          '</div>';
+        }).join("");
+      }
+
+      function renderWatch() {
+        var q = ($("search").value || "").trim().toLowerCase();
+        var isRplay = state.tab === "rplay";
+        var list = isRplay ? state.watch.rplay : state.watch.twitch;
+        var key = isRplay ? "oid" : "login";
+
+        $("cnt-rplay").textContent = String(state.watch.rplay.length);
+        $("cnt-twitch").textContent = String(state.watch.twitch.length);
+        $("watchMeta").textContent = "RPLAY " + state.watch.rplay.length + " · Twitch " + state.watch.twitch.length;
+        $("add-id").placeholder = isRplay ? "oid 或直播链接" : "login 或 Twitch 链接";
+        $("add-name").placeholder = isRplay ? "显示名称（必填）" : "显示名称（可选）";
+
+        var rows = (list || []).filter(function (it) {
+          if (!q) return true;
+          return String(it.name || "").toLowerCase().indexOf(q) !== -1 ||
+                 String(it[key] || "").toLowerCase().indexOf(q) !== -1;
+        });
+
+        if (!rows.length) {
+          $("watchList").innerHTML = '<div class="empty">' + (q ? "没有匹配的主播" : "当前列表为空") + "</div>";
+          return;
+        }
+
+        $("watchList").innerHTML = rows.map(function (it) {
+          var rawId = String(it[key] || "");
+          var isLive = isRplay ? !!state.liveIds.rplay[rawId] : !!state.liveIds.twitch[rawId.toLowerCase()];
+          return '<div class="w-row">' +
+            '<div class="w-info">' +
+              '<div class="w-name">' + escapeHtml(it.name || rawId) +
+                (isLive ? '<span class="mini-live">在播</span>' : '') +
+              '</div>' +
+              '<div class="w-id">' + escapeHtml(rawId) + '</div>' +
+            '</div>' +
+            '<button class="btn-del" type="button" data-del="' + escapeHtml(rawId) + '" data-name="' + escapeHtml(it.name || rawId) + '">' +
+              '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/></svg>' +
+              '<span>删除</span>' +
+            '</button>' +
+          '</div>';
+        }).join("");
+      }
+
+      function renderNotified() {
+        var rArr = state.notified.rplay || [];
+        var tArr = state.notified.twitch || [];
+        var total = rArr.length + tArr.length;
+        $("noteMeta").textContent = (state.notified.date ? (state.notified.date + " · ") : "") + total + " 条";
+        $("btn-clear").disabled = total === 0;
+
+        var html = [];
+        rArr.forEach(function (oid) {
+          html.push('<div class="n-row">' +
+            '<span class="plat rplay">RPLAY</span>' +
+            '<div class="n-info"><div class="n-name">' + escapeHtml(nameOfRplay(oid)) + '</div><div class="n-id">' + escapeHtml(oid) + '</div></div>' +
+            '<span class="n-tag">已推送</span>' +
+          '</div>');
+        });
+        tArr.forEach(function (login) {
+          html.push('<div class="n-row">' +
+            '<span class="plat twitch">Twitch</span>' +
+            '<div class="n-info"><div class="n-name">' + escapeHtml(nameOfTwitch(login)) + '</div><div class="n-id">' + escapeHtml(login) + '</div></div>' +
+            '<span class="n-tag">已推送</span>' +
+          '</div>');
+        });
+        $("noteList").innerHTML = html.length ? html.join("") : '<div class="empty">今天还没有推送记录</div>';
+      }
+
+      function renderLogs(lines) {
+        var arr = Array.isArray(lines) ? lines : [];
+        $("logMeta").textContent = "最近 " + arr.length + " 行";
+        if (!arr.length) {
+          $("logBox").innerHTML = '<div class="empty">暂无日志</div>';
+          return;
+        }
+        var items = arr.slice().reverse();
+        $("logBox").innerHTML = items.map(function (line) {
+          var m = /^\[(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})\]\s*(.*)$/.exec(line || "");
+          var tm = m ? m[2] : "";
+          var body = m ? m[3] : String(line || "");
+          var lv = "INFO";
+          var cls = "info";
+          if (body.indexOf("在播 ") === 0) { lv = "LIVE"; cls = "ok"; }
+          else if (body.indexOf("pass 已续期") !== -1) { lv = "PASS"; cls = "ok"; }
+          else if (body.indexOf("未拿到") !== -1 || body.indexOf("未成功") !== -1 || body.indexOf("跳过") !== -1) { lv = "WARN"; cls = "warn"; }
+          else if (body.indexOf("Error") !== -1 || body.indexOf("失败") !== -1 || body.indexOf("异常") !== -1) { lv = "ERR"; cls = "bad"; }
+          else if (body.indexOf("全站直播") !== -1) { lv = "POLL"; cls = "info"; }
+
+          return '<div class="log-row">' +
+            (tm ? '<time>' + escapeHtml(tm) + '</time>' : '') +
+            '<span class="lv ' + cls + '">' + lv + '</span>' +
+            '<span class="lmsg">' + escapeHtml(body) + '</span>' +
+          '</div>';
+        }).join("");
+      }
+
+      async function loadCachedAll() {
+        if (state.loadPromise) return state.loadPromise;
+        state.loading = true;
+        state.loadPromise = (async function () {
+        try {
+          var results = await Promise.all([
+            apiGet("status"),
+            apiGet("live"),
+            apiGet("watchlist"),
+            apiGet("notified"),
+            apiGet("logs", "&lines=100")
+          ]);
+          var status = results[0];
+          var live = results[1];
+          var watch = results[2];
+          var notified = results[3];
+          var logs = results[4];
+
+          state.live = live || {};
+          state.watch = { rplay: watch.rplay || [], twitch: watch.twitch || [] };
+          state.notified = { date: notified.date || "", rplay: notified.rplay || [], twitch: notified.twitch || [] };
+
+          var taskEl = $("stTask");
+          taskEl.textContent = status.watcher_running ? "轮询中" : (status.task_state || "-");
+          taskEl.className = "v" + (status.watcher_running ? " ok" : "");
+          $("stTaskSub").textContent = "计划任务 · " + (status.task_state || "-");
+
+          $("stWindow").textContent = status.window || "20:45-23:30";
+          $("stWindowSub").textContent = status.in_window ? "当前处于时段内" : "当前处于时段外";
+
+          var pollTs = parsePollTime(status.last_log);
+          $("stPoll").textContent = pollTs ? shortTime(pollTs) : "-";
+          $("stPollSub").textContent = pollTs ? pollTs.split(" ")[0] : "暂无轮询记录";
+
+          var rc = (status.watchlist_counts || {}).rplay || state.watch.rplay.length;
+          var tc = (status.watchlist_counts || {}).twitch || state.watch.twitch.length;
+          $("stCount").textContent = "R " + rc + " / T " + tc;
+          $("stCountSub").textContent = "共 " + (rc + tc) + " 位主播";
+
+          $("updatedAt").textContent = status.server_time || "";
+          setSummary(
+            status.watcher_running ? "online" : (status.in_window ? "warn" : "online"),
+            status.watcher_running ? "监控运行中" : "接口在线"
+          );
+          banner("");
+
+          renderLive();
+          renderWatch();
+          renderNotified();
+          renderLogs(logs.lines || []);
+        } catch (err) {
+          setSummary("bad", "连接失败");
+          banner(err.message || "读取失败");
+        } finally {
+          state.loading = false;
+          state.loadPromise = null;
+        }
+        })();
+        return state.loadPromise;
+      }
+
+      async function refreshCachedManual() {
+        $("btn-refresh").disabled = true;
+        $("btn-refresh").classList.add("spin");
+        try {
+          await loadCachedAll();
+          if (!$("banner").classList.contains("show")) toast("已重新读取页面数据");
+        } finally {
+          $("btn-refresh").disabled = false;
+          $("btn-refresh").classList.remove("spin");
+        }
+      }
+
+      async function refreshLogsOnly() {
+        $("btn-logs").disabled = true;
+        try {
+          var results = await Promise.all([
+            apiGet("logs", "&lines=100"),
+            apiGet("live")
+          ]);
+          state.live = results[1] || state.live;
+          renderLive();
+          renderWatch();
+          renderLogs(results[0].lines || []);
+          toast("已刷新日志与本地缓存");
+        } catch (err) {
+          toast(err.message || "日志读取失败", true);
+        } finally {
+          $("btn-logs").disabled = false;
+        }
+      }
+
+      async function triggerCheckOnce() {
+        if (state.checking) return;
+        state.checking = true;
+        $("btn-check").disabled = true;
+        $("btn-check-label").textContent = "正在重新查询 RPLAY / Twitch…";
+        toast("正在实时检查并更新缓存（可能发送 Telegram，最长约 100 秒）…");
+        try {
+          var ctrl = new AbortController();
+          var timer = setTimeout(function () { ctrl.abort(); }, 120000);
+          var r = await streamFetch("/cgi-bin/stream?action=check-once&_=" + Date.now(), {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: "{}",
+            signal: ctrl.signal
+          });
+          clearTimeout(timer);
+          var data = await readJson(r);
+          toast(data.ok ? "本轮检查完成，缓存已更新" : (data.error || "检查失败"), !data.ok);
+          await loadCachedAll();
+        } catch (err) {
+          toast(err.name === "AbortError" ? "检查超时，请稍后刷新查看日志与缓存" : (err.message || "检查失败"), true);
+        } finally {
+          state.checking = false;
+          $("btn-check").disabled = false;
+          $("btn-check-label").textContent = "立即检查一次（刷新缓存并通知）";
+        }
+      }
+
+      $("btn-refresh").addEventListener("click", refreshCachedManual);
+      $("btn-check").addEventListener("click", triggerCheckOnce);
+      $("btn-logs").addEventListener("click", refreshLogsOnly);
+
+      $("tab-rplay").addEventListener("click", function () {
+        state.tab = "rplay";
+        $("tab-rplay").setAttribute("aria-selected", "true");
+        $("tab-twitch").setAttribute("aria-selected", "false");
+        renderWatch();
+      });
+
+      $("tab-twitch").addEventListener("click", function () {
+        state.tab = "twitch";
+        $("tab-twitch").setAttribute("aria-selected", "true");
+        $("tab-rplay").setAttribute("aria-selected", "false");
+        renderWatch();
+      });
+
+      $("search").addEventListener("input", renderWatch);
+
+      $("btn-add").addEventListener("click", async function () {
+        var id = ($("add-id").value || "").trim();
+        var name = ($("add-name").value || "").trim();
+        if (!id) { toast("请填写 oid / login 或直播链接", true); return; }
+        if (state.tab === "rplay" && !name) { toast("RPLAY 需要填写显示名称", true); return; }
+        $("btn-add").disabled = true;
+        try {
+          if (state.tab === "rplay") await apiPost("watchlist-rplay", { oid: id, name: name });
+          else await apiPost("watchlist-twitch", name ? { login: id, name: name } : { login: id });
+          $("add-id").value = "";
+          $("add-name").value = "";
+          toast("已加入关注列表");
+          await loadCachedAll();
+        } catch (err) {
+          toast(err.message || "新增失败", true);
+        } finally {
+          $("btn-add").disabled = false;
+        }
+      });
+
+      $("watchList").addEventListener("click", async function (ev) {
+        var btn = ev.target.closest("[data-del]");
+        if (!btn) return;
+        var id = btn.getAttribute("data-del");
+        var name = btn.getAttribute("data-name") || id;
+        var ok = await ask("确认删除主播", "确认从关注列表中移除「" + name + "」（" + id + "）？");
+        if (!ok) return;
+        try {
+          if (state.tab === "rplay") await apiPost("watchlist-rplay-del", {}, "&oid=" + encodeURIComponent(id));
+          else await apiPost("watchlist-twitch-del", {}, "&login=" + encodeURIComponent(id));
+          toast("已删除 " + name);
+          await loadCachedAll();
+        } catch (err) {
+          toast(err.message || "删除失败", true);
+        }
+      });
+
+      $("btn-clear").addEventListener("click", async function () {
+        var ok = await ask("清空今日通知记录", "确认清空今日已通知记录？清空后同一天主播再次开播会重新推送 Telegram。");
+        if (!ok) return;
+        try {
+          await apiPost("notified-clear", {});
+          toast("今日通知记录已清空");
+          await loadCachedAll();
+        } catch (err) {
+          toast(err.message || "清空失败", true);
+        }
+      });
+
+      $("modal-cancel").addEventListener("click", function () { closeAsk(false); });
+      $("modal-ok").addEventListener("click", function () { closeAsk(true); });
+      $("modal").addEventListener("click", function (ev) {
+        if (ev.target === $("modal")) closeAsk(false);
+      });
+      document.addEventListener("keydown", function (ev) {
+        if (ev.key === "Escape" && state.pending) closeAsk(false);
+      });
+
+      loadCachedAll();
+      setInterval(function () {
+        if (!document.hidden && !state.checking) loadCachedAll();
+      }, AUTO_REFRESH_MS);
+    })();
+  </script>
+</body>
+</html>
